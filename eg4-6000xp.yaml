@@ -1,16 +1,32 @@
+# EG4 6000XP on a LilyGo T-CAN485 — ESPHome 2026.11.0 or later.
+# Single-file configuration. Only Wi-Fi credentials come from secrets.yaml.
+
+# Slots 0–6 are numeric settings. Each additional slot tracks one logical
+# write, even when a schedule spans two registers. Clock writes are untracked.
+substitutions:
+  mode_slot: "7"
+  charge_time_slot: "8"
+  ac_first_slot: "9"
+  untracked: "-1"
+  write_timeout_ms: "30000"
+  all_day_end: "0x3B17"  # 23:59, minutes in the high byte
+  charge_mask: "0x0E"
+  discharge_mask: "0x30"
+
+# Board and network setup
+# ------------------------------------------------------------------------
 esphome:
   name: 6000xp
   friendly_name: 6000xp
-  # One-shot requests use the standard ESPHome Modbus client actions.
-  min_version: 2026.9.1
+  min_version: 2026.11.0
   on_boot:
-      then:
-        - light.turn_on:
-            id: led
-            brightness: 20%
-            red: 100%
-            green: 100%
-            blue: 100%
+    then:
+      - light.turn_on:
+          id: led
+          brightness: 20%
+          red: 100%
+          green: 100%
+          blue: 100%
 
 esp32:
   board: esp32dev
@@ -26,7 +42,7 @@ logger:
 api:
   reboot_timeout: 0s
   encryption:
-    key: "sk3Mj3R0oEgR8iFS0TcuLyqFN8pv1+CZ4I6eZ3NmBNA="
+    key: ••••••••
 
 ota:
   - platform: esphome
@@ -70,6 +86,9 @@ modbus:
     send_wait_time: 500ms
     turnaround_time: 200ms
 
+
+# Inverter communication and outage recovery
+# ------------------------------------------------------------------------
 modbus_controller:
   - address: 1
     update_interval: 15s
@@ -79,25 +98,29 @@ modbus_controller:
     offline_skip_updates: 2
     on_offline:
       then:
-        - lambda: |-
-            ESP_LOGW("inverter", "Modbus offline after FC%d register %d",
-                     function_code, address);
-            id(inverter_modbus_online).publish_state(false);
-            id(inverter_modbus_status).publish_state(
-              str_sprintf("Offline: FC%d register %d", function_code, address));
+        - logger.log:
+            level: WARN
+            tag: inverter
+            format: "Modbus offline after FC%d register %d"
+            args: [function_code, address]
+        - binary_sensor.template.publish:
+            id: inverter_modbus_online
+            state: OFF
+        - text_sensor.template.publish:
+            id: inverter_modbus_status
+            state: !lambda |-
+              return str_sprintf("Offline: FC%d register %d", function_code, address);
 
+        # Reject writes until the recovery read has refreshed the cached values.
+        - globals.set: {id: reg120_shadow_valid, value: "false"}
+        - globals.set: {id: ac_first_schedule_valid, value: "false"}
+        - globals.set: {id: deferred_charge_bits, value: "0"}
+        - lambda: |-
             // Discard queued one-shot requests from before this outage.
             ++id(modbus_connection_epoch);
 
-            // ESPHome retires this device's queued frames when it is
-            // declared offline. Keep the pending generations until the
-            // recovery read reconciles them; invalid shadows reject new
-            // writes meanwhile.
-            id(reg120_shadow_valid) = false;
-            id(ac_first_schedule_valid) = false;
-
+            // Keep pending generations for reconciliation on reconnect.
             id(ac_charge_time_valid).fill(false);
-
             id(config_valid).fill(false);
 
             // Make writable settings visibly unavailable instead of leaving
@@ -109,74 +132,83 @@ modbus_controller:
             id(ac_charge_cur).publish_state(NAN);
             id(ac_couple_start_soc).publish_state(NAN);
             id(ac_couple_end_soc).publish_state(NAN);
-            // SOC drives an automation, so never let a pre-outage value be
-            // treated as current after communication is lost.
+
+            // Never let a previous SOC reading drive charging after an outage.
             id(vbat).publish_state(NAN);
             id(bat_soc).publish_state(NAN);
+
     on_online:
       then:
-        - lambda: |-
-            ESP_LOGI("inverter", "Modbus online; scheduling authoritative state refresh");
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online - refreshing state");
+        - logger.log:
+            level: INFO
+            tag: inverter
+            format: "Modbus online, refreshing inverter state"
+        - binary_sensor.template.publish:
+            id: inverter_modbus_online
+            state: ON
+        - text_sensor.template.publish:
+            id: inverter_modbus_status
+            state: "Online - refreshing state"
         - script.execute: refresh_inverter_state
 
-# Register 120 contains multiple independent controls. All writers use this
-# shared shadow and one serialized script so a second change cannot overwrite
-# or be swallowed by a first write that is still in flight.
+
+# LilyGo T-CAN485 transceiver power and enable pins
+# ------------------------------------------------------------------------
+output:
+  - platform: gpio
+    id: ENABLE_PIN
+    pin:
+      number: GPIO19
+      inverted: true
+  - platform: gpio
+    id: SE_PIN
+    pin:
+      number: GPIO17
+      inverted: true
+  - platform: gpio
+    id: ENABLE_5V_PIN
+    pin:
+      number: GPIO16
+      inverted: true
+
+
+# Shared state — current values, pending writes, and saved schedules
+# ------------------------------------------------------------------------
 globals:
+  # All three arrays use the same slot. Zero acknowledgement time means
+  # queued locally, still waiting for the inverter's FC06 response.
+  - id: write_pending
+    type: 'std::array<bool, 10>'
+  - id: acknowledged_at
+    type: 'std::array<uint32_t, 10>'
+  - id: write_generation
+    type: 'std::array<uint32_t, 10>'
+
+  - id: config_shadow
+    type: 'std::array<uint16_t, 7>'
+  - id: config_valid
+    type: 'std::array<bool, 7>'
+
   - id: reg120_shadow
     type: uint16_t
-    restore_value: no
-    initial_value: '0'
   - id: reg120_shadow_valid
     type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: reg120_write_pending
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: reg120_pending_since
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
-  - id: reg120_write_generation
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
   - id: reg120_verification_dispatch
     type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: ac_first_write_pending
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: ac_first_pending_since
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
-  - id: ac_first_write_generation
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
+  - id: deferred_charge_bits
+    type: uint16_t
+
+  # Keep the original persistent IDs so saved windows survive an upgrade.
   - id: ac_first_schedule_valid
     type: bool
-    restore_value: no
-    initial_value: 'false'
   - id: ac_first_desired_on
     type: bool
     restore_value: yes
     initial_value: 'false'
   - id: ac_first_current_start
     type: uint16_t
-    restore_value: no
-    initial_value: '0'
   - id: ac_first_current_end
     type: uint16_t
-    restore_value: no
-    initial_value: '0'
   - id: ac_first_desired_start
     type: uint16_t
     restore_value: yes
@@ -199,120 +231,43 @@ globals:
     initial_value: 'false'
   - id: ac_first_retry_count
     type: uint8_t
-    restore_value: no
-    initial_value: '0'
   - id: ac_first_verification_dispatch
     type: bool
-    restore_value: no
-    initial_value: 'false'
   - id: ac_first_pair_fault
     type: bool
     restore_value: yes
     initial_value: 'false'
   - id: ac_first_custom_candidate_start
     type: uint16_t
-    restore_value: no
-    initial_value: '0'
   - id: ac_first_custom_candidate_end
     type: uint16_t
-    restore_value: no
-    initial_value: '0'
   - id: ac_first_custom_stable_samples
     type: uint8_t
-    restore_value: no
-    initial_value: '0'
-  # Seven writable scalar settings use one verified queue. Arrays are indexed
-  # as 105, 125, 160, 161, 168, 220 and 221 respectively.
-  - id: config_shadow
-    type: 'std::array<uint16_t, 7>'
-    restore_value: no
-    initial_value: '{0, 0, 0, 0, 0, 0, 0}'
-  - id: config_valid
-    type: 'std::array<bool, 7>'
-    restore_value: no
-    initial_value: '{false, false, false, false, false, false, false}'
-  - id: config_write_pending
-    type: 'std::array<bool, 7>'
-    restore_value: no
-    initial_value: '{false, false, false, false, false, false, false}'
-  - id: config_pending_since
-    type: 'std::array<uint32_t, 7>'
-    restore_value: no
-    initial_value: '{0, 0, 0, 0, 0, 0, 0}'
-  - id: config_write_generation
-    type: 'std::array<uint32_t, 7>'
-    restore_value: no
-    initial_value: '{0, 0, 0, 0, 0, 0, 0}'
-  # AC Charge window 1 is a pair: holding 68=start, 69=end.
+
   - id: ac_charge_time_shadow
     type: 'std::array<uint16_t, 2>'
-    restore_value: no
-    initial_value: '{0, 0}'
   - id: ac_charge_time_valid
     type: 'std::array<bool, 2>'
-    restore_value: no
-    initial_value: '{false, false}'
-  - id: ac_charge_time_write_pending
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: ac_charge_time_pending_since
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
-  - id: ac_charge_time_write_generation
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
 
-  # Standard Modbus actions run one at a time; reply handlers use this snapshot.
   - id: modbus_connection_epoch
     type: uint32_t
-    restore_value: no
-    initial_value: '0'
   - id: modbus_active_address
     type: int
-    restore_value: no
-    initial_value: '0'
   - id: modbus_active_slot
     type: int
-    restore_value: no
-    initial_value: '-4'
+    initial_value: '${untracked}'
   - id: modbus_active_generation
     type: uint32_t
-    restore_value: no
-    initial_value: '0'
   - id: modbus_active_peer_generation
     type: uint32_t
-    restore_value: no
-    initial_value: '0'
   - id: modbus_active_verify
     type: bool
-    restore_value: no
-    initial_value: 'false'
   - id: modbus_request_done
     type: bool
-    restore_value: no
-    initial_value: 'false'
 
-# Set pins required for LilyGo T-CAN485 board
-output:
-  - platform: gpio
-    id: ENABLE_PIN
-    pin:
-      number: GPIO19
-      inverted: true
-  - platform: gpio
-    id: SE_PIN
-    pin:
-      number: GPIO17
-      inverted: true
-  - platform: gpio
-    id: ENABLE_5V_PIN
-    pin:
-      number: GPIO16
-      inverted: true
 
+# Connection and feature status
+# ------------------------------------------------------------------------
 binary_sensor:
   - platform: modbus_controller
     modbus_controller_id: inverter_1
@@ -333,510 +288,39 @@ binary_sensor:
     entity_category: diagnostic
     icon: "mdi:progress-clock"
     lambda: |-
-      if (id(reg120_write_pending) || id(ac_first_write_pending) ||
-          id(ac_charge_time_write_pending)) return true;
-      for (bool pending : id(config_write_pending)) {
+      for (bool pending : id(write_pending)) {
         if (pending) return true;
       }
       return false;
 
+# Defaults shared by register sensors and numeric controls.
+.holding_word: &holding_word
+  platform: modbus_controller
+  modbus_controller_id: inverter_1
+  internal: true
+  register_type: holding
+  value_type: U_WORD
+
+.power_sensor: &power_sensor
+  platform: modbus_controller
+  modbus_controller_id: inverter_1
+  register_type: read
+  unit_of_measurement: "W"
+  value_type: U_WORD
+  state_class: measurement
+
+.setting: &setting
+  platform: template
+  # Stay unavailable until the first valid read. The shared handlers publish
+  # accepted changes and readbacks directly, without polling each number.
+  initial_value: nan
+  entity_category: config
+  step: 1
+  update_interval: never
+
+# Measurements and internal register readback
+# ------------------------------------------------------------------------
 sensor:
-
-
-  # Raw register 120 mirror and confirmed source for the shared local shadow
-  # Using sensor (not number) so HA cannot accidentally write to it
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    name: "reg120_raw"
-    id: reg120
-    register_type: holding
-    address: 120
-    value_type: U_WORD
-    internal: true
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-
-            // Ignore a stale periodic read while a newer desired value is in
-            // flight. If communication failed, accept the inverter as source
-            // of truth again after the pending-write grace period.
-            const uint32_t pending_age = millis() - id(reg120_pending_since);
-            if (id(reg120_write_pending) &&
-                (id(reg120_pending_since) == 0 || pending_age < 30000)) return;
-
-            const uint16_t confirmed = (uint16_t) x;
-            id(reg120_write_pending) = false;
-            id(reg120_shadow) = confirmed;
-            id(reg120_shadow_valid) = true;
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-            switch (confirmed & 0x0E) {
-              case 0x00: id(ac_charge_based_on).publish_state("Disabled"); break;
-              case 0x02: id(ac_charge_based_on).publish_state("According To Time"); break;
-              case 0x04: id(ac_charge_based_on).publish_state("According To Voltage"); break;
-              case 0x06: id(ac_charge_based_on).publish_state("According To SOC"); break;
-              case 0x08: id(ac_charge_based_on).publish_state("According To Voltage/Time"); break;
-              case 0x0A: id(ac_charge_based_on).publish_state("According To SOC/Time"); break;
-              default:
-                ESP_LOGW("reg120", "Unsupported AC charge type bits 0x%02X", confirmed & 0x0E);
-                break;
-            }
-
-            switch (confirmed & 0x30) {
-              case 0x00: id(discharge_control).publish_state("According To Voltage"); break;
-              case 0x10: id(discharge_control).publish_state("According To SOC"); break;
-              case 0x20: id(discharge_control).publish_state("According To Both"); break;
-              default:
-                ESP_LOGW("reg120", "Unsupported discharge control bits 0x%02X", confirmed & 0x30);
-                break;
-            }
-
-            // Verification of our own failed high-SOC disable must not create
-            // a tight write/read retry loop. Ordinary/authoritative reads do
-            // re-run the level policy so an external mode change is caught.
-            if (!id(reg120_verification_dispatch)) {
-              id(enforce_high_soc_charge_policy).execute();
-            }
-
-  # Read-only mirrors for writable settings. Home Assistant writes the
-  # template-number entities below; these sensors are the authoritative
-  # periodic/readback path from the inverter.
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: on_grid_eod_soc_raw
-    name: "on_grid_eod_soc_raw"
-    internal: true
-    register_type: holding
-    address: 105
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 0;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value > 90) {
-              ESP_LOGW("settings", "Rejected invalid register 105 value %u", value);
-              id(config_valid)[slot] = false;
-              id(on_grid_eod_soc).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(on_grid_eod_soc).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: discharge_cutoff_soc_raw
-    name: "discharge_cutoff_soc_raw"
-    internal: true
-    register_type: holding
-    address: 125
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 1;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value > 90) {
-              ESP_LOGW("settings", "Rejected invalid register 125 value %u", value);
-              id(config_valid)[slot] = false;
-              id(discharge_cutoff_soc).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(discharge_cutoff_soc).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_charge_start_raw
-    name: "ac_charge_start_raw"
-    internal: true
-    register_type: holding
-    address: 160
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 2;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value < 1 || value > 90) {
-              ESP_LOGW("settings", "Rejected invalid register 160 value %u", value);
-              id(config_valid)[slot] = false;
-              id(ac_charge_start).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(ac_charge_start).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_charge_stop_raw
-    name: "ac_charge_stop_raw"
-    internal: true
-    register_type: holding
-    address: 161
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 3;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value < 20 || value > 100) {
-              ESP_LOGW("settings", "Rejected invalid register 161 value %u", value);
-              id(config_valid)[slot] = false;
-              id(ac_charge_stop).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(ac_charge_stop).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_charge_cur_raw
-    name: "ac_charge_cur_raw"
-    internal: true
-    register_type: holding
-    address: 168
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 4;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value > 125) {
-              ESP_LOGW("settings", "Rejected invalid register 168 value %u", value);
-              id(config_valid)[slot] = false;
-              id(ac_charge_cur).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(ac_charge_cur).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_couple_start_soc_raw
-    name: "ac_couple_start_soc_raw"
-    internal: true
-    register_type: holding
-    address: 220
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 5;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value > 101) {
-              ESP_LOGW("settings", "Rejected invalid register 220 value %u", value);
-              id(config_valid)[slot] = false;
-              id(ac_couple_start_soc).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(ac_couple_start_soc).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_couple_end_soc_raw
-    name: "ac_couple_end_soc_raw"
-    internal: true
-    register_type: holding
-    address: 221
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            const uint8_t slot = 6;
-            if (id(config_write_pending)[slot] &&
-                (id(config_pending_since)[slot] == 0 ||
-                 millis() - id(config_pending_since)[slot] < 30000)) return;
-            id(config_write_pending)[slot] = false;
-            const uint16_t value = uint16_t(x);
-            if (value > 101) {
-              ESP_LOGW("settings", "Rejected invalid register 221 value %u", value);
-              id(config_valid)[slot] = false;
-              id(ac_couple_end_soc).publish_state(NAN);
-              return;
-            }
-            id(config_shadow)[slot] = value;
-            id(config_valid)[slot] = true;
-            id(ac_couple_end_soc).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  # AC Charge schedule window 1. The 6000XP packs the hour in the low
-  # byte and minutes in the high byte: (minute << 8) | hour.
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_charge_start_time_raw
-    name: "ac_charge_start_time_raw"
-    internal: true
-    register_type: holding
-    address: 68
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            if (id(ac_charge_time_write_pending) &&
-                (id(ac_charge_time_pending_since) == 0 ||
-                 millis() - id(ac_charge_time_pending_since) < 30000)) return;
-            id(ac_charge_time_write_pending) = false;
-            const uint16_t raw = uint16_t(x);
-            if ((raw & 0xFF) > 23 || (raw >> 8) > 59) {
-              ESP_LOGW("charge_time", "Rejected invalid register 68 value 0x%04X", raw);
-              id(ac_charge_time_valid)[0] = false;
-              return;
-            }
-            id(ac_charge_time_shadow)[0] = raw;
-            id(ac_charge_time_valid)[0] = true;
-            id(ac_charge_start_time).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    id: ac_charge_end_time_raw
-    name: "ac_charge_end_time_raw"
-    internal: true
-    register_type: holding
-    address: 69
-    value_type: U_WORD
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-            if (id(ac_charge_time_write_pending) &&
-                (id(ac_charge_time_pending_since) == 0 ||
-                 millis() - id(ac_charge_time_pending_since) < 30000)) return;
-            id(ac_charge_time_write_pending) = false;
-            const uint16_t raw = uint16_t(x);
-            if ((raw & 0xFF) > 23 || (raw >> 8) > 59) {
-              ESP_LOGW("charge_time", "Rejected invalid register 69 value 0x%04X", raw);
-              id(ac_charge_time_valid)[1] = false;
-              return;
-            }
-            id(ac_charge_time_shadow)[1] = raw;
-            id(ac_charge_time_valid)[1] = true;
-            id(ac_charge_end_time).update();
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state("Online");
-
-  # AC First is a schedule, not a boolean. Read the first start/end window
-  # together (holding registers 152/153) and publish a confirmed switch state.
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
-    name: "ac_first_schedule_raw"
-    id: ac_first_schedule_raw
-    register_type: holding
-    address: 152
-    value_type: RAW
-    response_size: 4  # Read both schedule registers (152/153) for the lambda.
-    internal: true
-    lambda: |-
-      const size_t offset = item->offset;
-      if (data.size() < offset + 4) return NAN;
-      const uint16_t start = (uint16_t(data[offset]) << 8) |
-                             uint16_t(data[offset + 1]);
-      const uint16_t end = (uint16_t(data[offset + 2]) << 8) |
-                           uint16_t(data[offset + 3]);
-      id(ac_first_current_start) = start;
-      id(ac_first_current_end) = end;
-      if (start == 0x0000 && end == 0x3B17) return 1.0f;  // all day
-      if (start == 0x0000 && end == 0x0000) return 0.0f;  // disabled
-      return 2.0f;  // custom or partially written window
-    on_value:
-      then:
-        - lambda: |-
-            if (isnan(x)) return;
-
-            const uint32_t pending_age = millis() - id(ac_first_pending_since);
-            if (id(ac_first_write_pending) &&
-                !id(ac_first_verification_dispatch) &&
-                (id(ac_first_pending_since) == 0 || pending_age < 30000)) return;
-
-            bool pair_failed = false;
-            if (id(ac_first_write_pending)) {
-              const bool matched =
-                id(ac_first_current_start) == id(ac_first_desired_start) &&
-                id(ac_first_current_end) == id(ac_first_desired_end);
-              if (!matched && id(ac_first_retry_count) < 2) {
-                ++id(ac_first_retry_count);
-                ESP_LOGW("ac_first", "AC First pair did not match; retry %u of 2",
-                         id(ac_first_retry_count));
-                id(ac_first_pending_since) = 0;
-                id(write_ac_first_schedule).execute(int(id(ac_first_write_generation)));
-                return;
-              }
-              if (!matched) {
-                if (id(ac_first_desired_on)) {
-                  ESP_LOGE("ac_first", "All-day write failed; rolling window 1 back to its prior state");
-                  const uint32_t rollback_generation = ++id(ac_first_write_generation);
-                  id(ac_first_desired_on) = false;
-                  id(ac_first_desired_start) = id(ac_first_restore_available)
-                    ? id(ac_first_saved_start) : 0x0000;
-                  id(ac_first_desired_end) = id(ac_first_restore_available)
-                    ? id(ac_first_saved_end) : 0x0000;
-                  id(ac_first_retry_count) = 0;
-                  id(ac_first_pending_since) = 0;
-                  id(ac_first).publish_state(false);
-                  id(write_ac_first_schedule).execute(int(rollback_generation));
-                  return;
-                }
-                ESP_LOGE("ac_first", "AC First rollback/clear failed; publishing actual state");
-                pair_failed = true;
-                id(ac_first_pair_fault) = true;
-                id(ac_first_custom_stable_samples) = 0;
-              } else {
-                id(ac_first_pair_fault) = false;
-                if (x == 2.0f) {
-                  // A generation-tagged readback of our complete desired pair
-                  // is already authoritative; no second periodic sample is
-                  // needed after a successful Restore/rollback.
-                  id(ac_first_custom_candidate_start) = id(ac_first_current_start);
-                  id(ac_first_custom_candidate_end) = id(ac_first_current_end);
-                  id(ac_first_custom_stable_samples) = 2;
-                } else {
-                  id(ac_first_custom_stable_samples) = 0;
-                }
-                if (!id(ac_first_desired_on)) {
-                  id(ac_first_restore_available) = false;
-                }
-              }
-            } else {
-              const bool fault_target_matched =
-                id(ac_first_current_start) == id(ac_first_desired_start) &&
-                id(ac_first_current_end) == id(ac_first_desired_end);
-              if (id(ac_first_pair_fault) && fault_target_matched) {
-                // Clear a latched fault only when the physical pair reaches
-                // the exact failed target, not merely another valid schedule.
-                id(ac_first_pair_fault) = false;
-                if (x == 2.0f) {
-                  id(ac_first_custom_candidate_start) = id(ac_first_current_start);
-                  id(ac_first_custom_candidate_end) = id(ac_first_current_end);
-                  id(ac_first_custom_stable_samples) = 2;
-                } else {
-                  id(ac_first_custom_stable_samples) = 0;
-                }
-                if (!id(ac_first_desired_on)) {
-                  id(ac_first_restore_available) = false;
-                }
-              }
-
-              if (!id(ac_first_pair_fault)) {
-                if (x == 2.0f) {
-                  // An external app may update the two words separately. Do
-                  // not persist a mixed in-between pair: require the same
-                  // custom pair in two consecutive complete FC03 samples.
-                  const bool matches_saved = id(ac_first_restore_available) &&
-                    id(ac_first_current_start) == id(ac_first_saved_start) &&
-                    id(ac_first_current_end) == id(ac_first_saved_end);
-                  if (matches_saved) {
-                    id(ac_first_custom_candidate_start) = id(ac_first_current_start);
-                    id(ac_first_custom_candidate_end) = id(ac_first_current_end);
-                    id(ac_first_custom_stable_samples) = 2;
-                  } else if (
-                      id(ac_first_current_start) == id(ac_first_custom_candidate_start) &&
-                      id(ac_first_current_end) == id(ac_first_custom_candidate_end)) {
-                    if (id(ac_first_custom_stable_samples) < 2) {
-                      ++id(ac_first_custom_stable_samples);
-                    }
-                  } else {
-                    id(ac_first_custom_candidate_start) = id(ac_first_current_start);
-                    id(ac_first_custom_candidate_end) = id(ac_first_current_end);
-                    id(ac_first_custom_stable_samples) = 1;
-                  }
-                  if (id(ac_first_custom_stable_samples) >= 2) {
-                    id(ac_first_saved_start) = id(ac_first_current_start);
-                    id(ac_first_saved_end) = id(ac_first_current_end);
-                    id(ac_first_restore_available) = true;
-                  }
-                } else if (x == 0.0f) {
-                  id(ac_first_restore_available) = false;
-                  id(ac_first_custom_stable_samples) = 0;
-                } else {
-                  id(ac_first_custom_stable_samples) = 0;
-                }
-              }
-            }
-
-            id(ac_first_write_pending) = false;
-            id(ac_first_schedule_valid) = true;
-            id(ac_first).publish_state(x == 1.0f);
-            if (id(ac_first_pair_fault)) {
-              if (x == 1.0f) {
-                id(ac_first_window1_status).publish_state(
-                  "FAULT - Write Mismatch (Actual: All Day)");
-              } else if (x == 0.0f) {
-                id(ac_first_window1_status).publish_state(
-                  "FAULT - Write Mismatch (Actual: Disabled)");
-              } else {
-                id(ac_first_window1_status).publish_state(
-                  "FAULT - Write Mismatch (Actual: Custom/Partial)");
-              }
-            } else if (x == 1.0f) {
-              id(ac_first_window1_status).publish_state("All Day");
-            } else if (x == 0.0f) {
-              id(ac_first_window1_status).publish_state("Disabled");
-            } else {
-              id(ac_first_window1_status).publish_state(
-                id(ac_first_custom_stable_samples) >= 2
-                  ? "Custom Schedule"
-                  : "Custom Schedule (Confirming)");
-            }
-            id(inverter_modbus_online).publish_state(true);
-            id(inverter_modbus_status).publish_state(
-              pair_failed ? "Online - AC First window mismatch" : "Online");
-
   - platform: modbus_controller
     modbus_controller_id: inverter_1
     name: "Battery Voltage"
@@ -855,6 +339,7 @@ sensor:
     name: "Battery State of Charge"
     id: bat_soc
     address: 5
+    bitmask: 0x00FF  # The low byte carries the battery percentage.
     register_type: read
     value_type: U_WORD
     unit_of_measurement: "%"
@@ -862,14 +347,12 @@ sensor:
     accuracy_decimals: 0
     filters:
       - lambda: |-
-          // reg 5 appears packed as 0xHHLL (HH=other, LL=SOC)
-          if (isnan(x)) return NAN;
-          const uint8_t soc = uint16_t(x) & 0xFF;
-          if (soc > 100) {
-            ESP_LOGW("battery", "Rejected invalid SOC value %u", soc);
+          // Invalid readings must not trigger a full-battery action.
+          if (x > 100) {
+            ESP_LOGW("battery", "Rejected invalid SOC value %.0f", x);
             return NAN;
           }
-          return float(soc);
+          return x;
     # This is deliberately level-triggered instead of edge-triggered. If the
     # controller was still starting when SOC reached 100%, the policy retries
     # on the next valid poll rather than waiting for SOC to fall and rise again.
@@ -877,25 +360,15 @@ sensor:
       then:
         - script.execute: enforce_high_soc_charge_policy
 
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
+  - <<: *power_sensor
     name: "Battery Charge"
     id: bat_charge
-    register_type: read
     address: 10
-    unit_of_measurement: "W"
-    value_type: U_WORD
-    state_class: measurement
 
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
+  - <<: *power_sensor
     name: "Battery Discharge"
     id: bat_discharge
-    register_type: read
     address: 11
-    unit_of_measurement: "W"
-    value_type: U_WORD
-    state_class: measurement
 
   - platform: modbus_controller
     modbus_controller_id: inverter_1
@@ -910,38 +383,23 @@ sensor:
     filters:
       - multiply: 0.1
 
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
+  - <<: *power_sensor
     name: "AC Charge Power"
     id: prec
-    register_type: read
     address: 17
     reuse_previous_range: true  # Join across the gap after register 12.
-    unit_of_measurement: "W"
-    value_type: U_WORD
-    state_class: measurement
 
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
+  - <<: *power_sensor
     name: "EPS Power"
     id: eps_power
-    register_type: read
     address: 24
     reuse_previous_range: true  # Join across the gap after register 17.
-    unit_of_measurement: "W"
-    value_type: U_WORD
-    state_class: measurement
 
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
+  - <<: *power_sensor
     name: "Grid Import Power"
     id: pinv
-    register_type: read
     address: 27
     reuse_previous_range: true  # Join across the gap after register 24.
-    unit_of_measurement: "W"
-    value_type: U_WORD
-    state_class: measurement
 
   - platform: modbus_controller
     modbus_controller_id: inverter_1
@@ -954,21 +412,546 @@ sensor:
     value_type: U_WORD
     state_class: measurement
 
-  - platform: modbus_controller
-    modbus_controller_id: inverter_1
+  - <<: *power_sensor
     name: "AC Couple Power"
     id: ac_couple_power
-    register_type: read
     address: 153
-    unit_of_measurement: "W"
-    value_type: U_WORD
-    state_class: measurement
 
+  # Numeric register slots match the number controls and write rules below.
+  - <<: *holding_word
+    id: on_grid_eod_soc_raw
+    name: "on_grid_eod_soc_raw"
+    address: 105
+    on_value:
+      - lambda: id(handle_config_read).execute(0, x, id(on_grid_eod_soc));
+
+  - <<: *holding_word
+    id: discharge_cutoff_soc_raw
+    name: "discharge_cutoff_soc_raw"
+    address: 125
+    on_value:
+      - lambda: id(handle_config_read).execute(1, x, id(discharge_cutoff_soc));
+
+  - <<: *holding_word
+    id: ac_charge_start_raw
+    name: "ac_charge_start_raw"
+    address: 160
+    on_value:
+      - lambda: id(handle_config_read).execute(2, x, id(ac_charge_start));
+
+  - <<: *holding_word
+    id: ac_charge_stop_raw
+    name: "ac_charge_stop_raw"
+    address: 161
+    on_value:
+      - lambda: id(handle_config_read).execute(3, x, id(ac_charge_stop));
+
+  - <<: *holding_word
+    id: ac_charge_cur_raw
+    name: "ac_charge_cur_raw"
+    address: 168
+    on_value:
+      - lambda: id(handle_config_read).execute(4, x, id(ac_charge_cur));
+
+  - <<: *holding_word
+    id: ac_couple_start_soc_raw
+    name: "ac_couple_start_soc_raw"
+    address: 220
+    on_value:
+      - lambda: id(handle_config_read).execute(5, x, id(ac_couple_start_soc));
+
+  - <<: *holding_word
+    id: ac_couple_end_soc_raw
+    name: "ac_couple_end_soc_raw"
+    address: 221
+    on_value:
+      - lambda: id(handle_config_read).execute(6, x, id(ac_couple_end_soc));
+
+  - <<: *holding_word
+    id: reg120
+    name: "reg120_raw"
+    address: 120
+    on_value:
+      then:
+        - lambda: |-
+            if (isnan(x)) return;
+
+            // Ignore a stale periodic read while a newer desired value is in
+            // flight. If communication failed, accept the inverter as source
+            // of truth again after the pending-write grace period.
+            const uint32_t ack = id(acknowledged_at)[${mode_slot}];
+            if (id(write_pending)[${mode_slot}] &&
+                (ack == 0 || millis() - ack < ${write_timeout_ms})) return;
+
+            const uint16_t confirmed = uint16_t(x);
+            id(write_pending)[${mode_slot}] = false;
+            id(reg120_shadow) = confirmed;
+            id(reg120_shadow_valid) = true;
+            id(mark_online).execute();
+
+            // The select options are ordered by the inverter's bit-field values.
+            const size_t charge = (confirmed & ${charge_mask}) >> 1;
+            const size_t discharge = (confirmed & ${discharge_mask}) >> 4;
+            if (id(ac_charge_based_on).has_index(charge))
+              id(ac_charge_based_on).publish_state(charge);
+            else
+              ESP_LOGW("reg120", "Unsupported charge mode %u", unsigned(charge));
+            if (id(discharge_control).has_index(discharge))
+              id(discharge_control).publish_state(discharge);
+            else
+              ESP_LOGW("reg120", "Unsupported discharge mode %u", unsigned(discharge));
+
+            // Verification of our own failed high-SOC disable must not create
+            // a tight write/read retry loop. Ordinary/authoritative reads do
+            // re-run the level policy so an external mode change is caught.
+            if (!id(reg120_verification_dispatch)) {
+              id(enforce_high_soc_charge_policy).execute();
+            }
+
+  - platform: modbus_controller
+    modbus_controller_id: inverter_1
+    name: "ac_first_schedule_raw"
+    id: ac_first_schedule_raw
+    register_type: holding
+    address: 152
+    value_type: RAW
+    response_size: 4  # Read both schedule registers (152/153) for the lambda.
+    internal: true
+    lambda: |-
+      const size_t offset = item->offset;
+      if (data.size() < offset + 4) return NAN;
+      const uint32_t ack = id(acknowledged_at)[${ac_first_slot}];
+      if (id(write_pending)[${ac_first_slot}] && !id(ac_first_verification_dispatch) &&
+          (ack == 0 || millis() - ack < ${write_timeout_ms})) return NAN;
+
+      // Only accepted samples may change the current window.
+      const uint16_t start = (uint16_t(data[offset]) << 8) |
+                             uint16_t(data[offset + 1]);
+      const uint16_t end = (uint16_t(data[offset + 2]) << 8) |
+                           uint16_t(data[offset + 3]);
+      id(ac_first_current_start) = start;
+      id(ac_first_current_end) = end;
+      return 1.0f;  // Both words were received.
+    filters:
+      - filter_out: nan  # Skip short frames and stale polls.
+    on_value:
+      - script.execute: reconcile_ac_first
+
+  - <<: *holding_word
+    id: ac_charge_start_time_raw
+    name: "ac_charge_start_time_raw"
+    address: 68
+    on_value:
+      - script.execute:
+          id: handle_charge_time_read
+          slot: 0
+          value: !lambda return x;
+
+  - <<: *holding_word
+    id: ac_charge_end_time_raw
+    name: "ac_charge_end_time_raw"
+    address: 69
+    on_value:
+      - script.execute:
+          id: handle_charge_time_read
+          slot: 1
+          value: !lambda return x;
+
+
+# Numeric settings and shared readback handling
+# ------------------------------------------------------------------------
 script:
-  # Reply handlers have no access to script arguments. Serialize native actions
-  # so their metadata remains valid until a terminal callback completes the request.
-  # Slots: 0-6=scalar settings, -1=register 120, -2=charge times, -3=AC First,
-  # -4=clock/battery. The epoch prevents pre-outage requests being replayed later.
+  - id: mark_online
+    then:
+      - binary_sensor.template.publish:
+          id: inverter_modbus_online
+          state: ON
+      - text_sensor.template.publish:
+          id: inverter_modbus_status
+          state: !lambda |-
+            return id(ac_first_pair_fault) ? "Online - AC First window mismatch" : "Online";
+
+  - id: handle_config_read
+    parameters: &config_parameters
+      slot: int
+      value: float
+      control: number::Number*
+    then:
+      - lambda: |-
+          if (slot < 0 || slot >= int(id(config_valid).size()) || isnan(value)) return;
+          const uint32_t ack = id(acknowledged_at)[slot];
+          if (id(write_pending)[slot] && (ack == 0 || millis() - ack < ${write_timeout_ms})) return;
+          id(write_pending)[slot] = false;
+
+          // The template number defines the allowed range for both directions.
+          if (value < control->traits.get_min_value() || value > control->traits.get_max_value()) {
+            ESP_LOGW("settings", "Rejected invalid %s value %.0f", LOG_STR_ARG(control->get_log_name()), value);
+            id(config_valid)[slot] = false;
+            control->publish_state(NAN);
+            return;
+          }
+          id(config_shadow)[slot] = uint16_t(value);
+          id(config_valid)[slot] = true;
+          control->publish_state(id(config_shadow)[slot]);
+          id(mark_online).execute();
+
+  - id: handle_config_write
+    parameters: *config_parameters
+    then:
+      - lambda: |-
+          // Adjacent start/stop settings are read back as a pair. The two
+          // discharge limits are related but live in separate register ranges.
+          enum Rule { INDEPENDENT, AT_LEAST, AT_MOST, BELOW, ABOVE };
+          struct Setting { int address, verify_address, count, peer; Rule rule; };
+          static constexpr Setting settings[] = {
+            // write, read, words, peer, comparison with peer
+            {105, 105, 1,  1, AT_LEAST},     // On Grid EOD SOC
+            {125, 125, 1,  0, AT_MOST},      // Discharge Cut-off SOC
+            {160, 160, 2,  3, BELOW},        // AC Charge Start
+            {161, 160, 2,  2, ABOVE},        // AC Charge Stop
+            {168, 168, 1, -1, INDEPENDENT},  // AC Charge Current
+            {220, 220, 2,  6, BELOW},        // AC Couple Start SOC
+            {221, 220, 2,  5, ABOVE},        // AC Couple End SOC
+          };
+          if (slot < 0 || slot >= int(std::size(settings))) return;
+          const auto &setting = settings[slot];
+          const int peer = setting.peer;
+          if (!id(config_valid)[slot] || (peer >= 0 && !id(config_valid)[peer])) {
+            ESP_LOGW("settings", "Waiting for register data before changing %s", LOG_STR_ARG(control->get_log_name()));
+            return;
+          }
+          if (!std::isfinite(value) || value < control->traits.get_min_value() ||
+              value > control->traits.get_max_value()) {
+            control->publish_state(id(config_shadow)[slot]);
+            return;
+          }
+          const uint16_t desired = uint16_t(lroundf(value));
+          if (peer >= 0) {
+            if (id(write_pending)[peer]) {
+              ESP_LOGW("settings", "Wait for the paired SOC write to be confirmed");
+              control->publish_state(id(config_shadow)[slot]);
+              return;
+            }
+            const uint16_t limit = id(config_shadow)[peer];
+            const char *required = nullptr;
+            switch (setting.rule) {
+              case AT_LEAST: if (desired <  limit) required = ">="; break;
+              case AT_MOST:  if (desired >  limit) required = "<="; break;
+              case BELOW:    if (desired >= limit) required = "<";  break;
+              case ABOVE:    if (desired <= limit) required = ">";  break;
+              case INDEPENDENT: break;
+            }
+            if (required) {
+              ESP_LOGW("settings", "Rejected %s %u: must be %s %u",
+                       LOG_STR_ARG(control->get_log_name()), desired, required, limit);
+              control->publish_state(id(config_shadow)[slot]);
+              return;
+            }
+          }
+          id(config_shadow)[slot] = desired;
+          const uint32_t generation = ++id(write_generation)[slot];
+          id(write_pending)[slot] = true;
+          id(acknowledged_at)[slot] = 0;
+          control->publish_state(id(config_shadow)[slot]);
+          id(write_verified_config_word).execute(slot, setting.address, desired,
+            setting.verify_address, setting.count, generation);
+
+  - id: write_verified_config_word
+    mode: parallel
+    max_runs: 64
+    parameters:
+      slot: int
+      address: int
+      value: int
+      verify_address: int
+      verify_count: int
+      generation: uint32_t
+    then:
+      # Coalesce slider chatter for the same register before it reaches the
+      # Modbus queue; different settings can still proceed independently.
+      - delay: 50ms
+      - lambda: |-
+          if (slot < 0 || slot >= 7 ||
+              generation != id(write_generation)[slot]) {
+            return;
+          }
+
+          id(queue_write).execute(address, value, slot);
+          id(queue_readback).execute(verify_address, verify_count, slot, true);
+
+# Register 120 holds two independent mode fields.
+  - id: enforce_high_soc_charge_policy
+    mode: restart
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: auto_disable_charge_based_on
+              - sensor.in_range:
+                  id: bat_soc
+                  above: 100  # Inclusive. Invalid SOC readings are NaN.
+              - lambda: |-
+                  if (!id(reg120_shadow_valid)) return false;
+                  const uint16_t mode = id(reg120_shadow) & ${charge_mask};
+                  return mode == 0x02 || mode == 0x08 || mode == 0x0A;
+          then:
+            - logger.log: "Battery SOC is 100 percent; disabling time-based AC charging"
+            - select.set:
+                id: ac_charge_based_on
+                option: "Disabled"
+
+  - id: update_mode
+    parameters:
+      mask: uint16_t
+      bits: uint16_t
+    then:
+      - lambda: |-
+          if (!id(reg120_shadow_valid)) return;
+          id(reg120_shadow) = (id(reg120_shadow) & ~mask) | (bits & mask);
+          ++id(write_generation)[${mode_slot}];
+          id(write_pending)[${mode_slot}] = true;
+          id(acknowledged_at)[${mode_slot}] = 0;
+          if (mask == ${charge_mask})
+            id(ac_charge_based_on).publish_state(size_t(bits >> 1));
+          else
+            id(discharge_control).publish_state(size_t(bits >> 4));
+          id(write_reg120).execute();
+
+  - id: write_reg120
+    mode: restart
+    then:
+      # Coalesce near-simultaneous changes to the two register-120 controls.
+      - delay: 50ms
+      - lambda: |-
+          if (!id(write_pending)[${mode_slot}]) return;
+          id(queue_write).execute(120, id(reg120_shadow), ${mode_slot});
+          id(queue_readback).execute(120, 1, ${mode_slot}, true);
+
+# AC First window 1 — override, verification, rollback and status
+  - id: request_ac_first_schedule
+    mode: restart
+    parameters:
+      start_time: uint16_t
+      end_time: uint16_t
+      all_day: bool
+    then:
+      - lambda: |-
+          if (!all_day) id(deferred_charge_bits) = 0;
+          ++id(write_generation)[${ac_first_slot}];
+          id(ac_first_desired_on) = all_day;
+          id(ac_first_desired_start) = start_time;
+          id(ac_first_desired_end) = end_time;
+          id(ac_first_retry_count) = 0;
+          id(write_pending)[${ac_first_slot}] = true;
+          id(acknowledged_at)[${ac_first_slot}] = 0;
+      - switch.template.publish:
+          id: ac_first
+          state: !lambda return all_day;
+      - script.execute: write_ac_first_schedule
+
+  - id: write_ac_first_schedule
+    then:
+      - script.execute:
+          id: queue_write
+          address: 152
+          value: !lambda return id(ac_first_desired_start);
+          slot: ${ac_first_slot}
+      - script.execute:
+          id: queue_write
+          address: 153
+          value: !lambda return id(ac_first_desired_end);
+          slot: ${ac_first_slot}
+      - script.execute:
+          id: queue_readback
+          address: 152
+          count: 2
+          slot: ${ac_first_slot}
+          verify: true
+
+  - id: reconcile_ac_first
+    then:
+      - lambda: |-
+          const uint16_t start = id(ac_first_current_start);
+          const uint16_t end = id(ac_first_current_end);
+          const bool all_day = start == 0 && end == ${all_day_end};
+          const bool disabled = start == 0 && end == 0;
+          const bool custom = !all_day && !disabled;
+          const bool pending = id(write_pending)[${ac_first_slot}];
+          const bool matched = start == id(ac_first_desired_start) && end == id(ac_first_desired_end);
+
+          if (pending && !matched) {
+            if (id(ac_first_retry_count) < 2) {
+              ++id(ac_first_retry_count);
+              ESP_LOGW("ac_first", "Window mismatch, retry %u of 2", id(ac_first_retry_count));
+              id(acknowledged_at)[${ac_first_slot}] = 0;
+              id(write_ac_first_schedule).execute();
+              return;
+            }
+            if (id(ac_first_desired_on)) {
+              ESP_LOGE("ac_first", "All-day write failed, restoring the prior window");
+              id(restore_or_clear_ac_first).execute();
+              return;
+            }
+            ESP_LOGE("ac_first", "Restore or clear failed, publishing actual window");
+            id(ac_first_pair_fault) = true;
+            id(ac_first_custom_stable_samples) = 0;
+          }
+
+          // A latched fault clears only when the exact requested pair appears.
+          if (matched && (pending || id(ac_first_pair_fault))) {
+            id(ac_first_pair_fault) = false;
+            if (!id(ac_first_desired_on)) id(ac_first_restore_available) = false;
+            id(ac_first_custom_stable_samples) = custom ? 2 : 0;
+            if (custom) {
+              id(ac_first_custom_candidate_start) = start;
+              id(ac_first_custom_candidate_end) = end;
+            }
+          }
+          if (!pending && !id(ac_first_pair_fault))
+            id(observe_ac_first_window).execute(start, end, custom, disabled);
+
+          id(write_pending)[${ac_first_slot}] = false;
+          id(ac_first_schedule_valid) = true;
+          id(publish_ac_first_status).execute(all_day, disabled);
+
+          // A switch state can be optimistic. Only a matching readback may
+          // release a waiting charge mode. Rollback, disable and outages cancel it.
+          if (pending && matched && all_day && id(deferred_charge_bits) != 0) {
+            const uint16_t bits = id(deferred_charge_bits);
+            id(deferred_charge_bits) = 0;
+            id(update_mode).execute(${charge_mask}, bits);
+            id(enforce_high_soc_charge_policy).execute();
+          }
+
+  - id: restore_or_clear_ac_first
+    then:
+      - lambda: |-
+          id(request_ac_first_schedule).execute(
+            id(ac_first_restore_available) ? id(ac_first_saved_start) : 0,
+            id(ac_first_restore_available) ? id(ac_first_saved_end) : 0, false);
+
+  - id: observe_ac_first_window
+    parameters:
+      start: uint16_t
+      end: uint16_t
+      custom: bool
+      disabled: bool
+    then:
+      - lambda: |-
+          auto &samples = id(ac_first_custom_stable_samples);
+          if (!custom) {
+            samples = 0;
+            if (disabled) id(ac_first_restore_available) = false;
+            return;
+          }
+          // An external app can change the words separately. Save a new
+          // custom window only after two consecutive matching reads.
+          const bool saved = id(ac_first_restore_available) &&
+            start == id(ac_first_saved_start) && end == id(ac_first_saved_end);
+          const bool repeated = start == id(ac_first_custom_candidate_start) &&
+                                end == id(ac_first_custom_candidate_end);
+          id(ac_first_custom_candidate_start) = start;
+          id(ac_first_custom_candidate_end) = end;
+          samples = (saved || (repeated && samples > 0)) ? 2 : 1;
+          if (samples == 2) {
+            id(ac_first_saved_start) = start;
+            id(ac_first_saved_end) = end;
+            id(ac_first_restore_available) = true;
+          }
+
+  - id: publish_ac_first_status
+    parameters:
+      all_day: bool
+      disabled: bool
+    then:
+      - switch.template.publish:
+          id: ac_first
+          state: !lambda return all_day;
+      - text_sensor.template.publish:
+          id: ac_first_window1_status
+          state: !lambda |-
+            if (id(ac_first_pair_fault)) {
+              const char *actual = all_day ? "All Day" : disabled ? "Disabled" : "Custom/Partial";
+              return str_sprintf("FAULT - Write Mismatch (Actual: %s)", actual);
+            }
+            if (all_day) return std::string("All Day");
+            if (disabled) return std::string("Disabled");
+            return std::string(id(ac_first_custom_stable_samples) >= 2
+              ? "Custom Schedule" : "Custom Schedule (Confirming)");
+      - script.execute: mark_online
+
+# AC Charge window 1 — hours in the low byte, minutes in the high byte
+  - id: handle_charge_time_read
+    parameters:
+      slot: int
+      value: float
+    then:
+      - lambda: |-
+          if (isnan(value)) return;
+          const uint32_t ack = id(acknowledged_at)[${charge_time_slot}];
+          if (id(write_pending)[${charge_time_slot}] && (ack == 0 || millis() - ack < ${write_timeout_ms})) return;
+          id(write_pending)[${charge_time_slot}] = false;
+          const uint16_t raw = uint16_t(value);
+          if ((raw & 0xFF) > 23 || (raw >> 8) > 59) {
+            ESP_LOGW("charge_time", "Rejected invalid register %d value 0x%04X", 68 + slot, raw);
+            id(ac_charge_time_valid)[slot] = false;
+            return;
+          }
+          id(ac_charge_time_shadow)[slot] = raw;
+          id(ac_charge_time_valid)[slot] = true;
+          if (slot == 0) id(ac_charge_start_time).update();
+          else id(ac_charge_end_time).update();
+          id(mark_online).execute();
+
+  - id: write_ac_charge_time
+    mode: restart
+    parameters:
+      slot: int
+      packed: int
+    then:
+      - lambda: |-
+          if (slot < 0 || slot > 1 || (packed & 0xFF) > 23 || (packed >> 8) > 59) return;
+          if (!id(ac_charge_time_valid)[0] || !id(ac_charge_time_valid)[1]) {
+            ESP_LOGW("charge_time", "Ignored %s-time change before window 1 was read",
+                     slot == 0 ? "start" : "end");
+            return;
+          }
+          id(ac_charge_time_shadow)[slot] = uint16_t(packed);
+          ++id(write_generation)[${charge_time_slot}];
+          id(write_pending)[${charge_time_slot}] = true;
+          id(acknowledged_at)[${charge_time_slot}] = 0;
+          if (slot == 0) id(ac_charge_start_time).update();
+          else id(ac_charge_end_time).update();
+
+          id(queue_write).execute(68 + slot, packed, ${charge_time_slot});
+          id(queue_readback).execute(68, 2, ${charge_time_slot}, true);
+
+# Modbus queue — snapshot generations and connection epoch when enqueuing.
+# FC06 writes one word. FC03 reads settings. FC04 reads battery telemetry.
+  - id: queue_write
+    parameters:
+      address: int
+      value: int
+      slot: int
+    then:
+      - lambda: |-
+          const uint32_t generation = slot == ${untracked} ? 0 : id(write_generation)[slot];
+          id(modbus_request).execute(6, address, value, slot, generation, 0,
+            false, id(modbus_connection_epoch));
+
+  - id: queue_readback
+    parameters:
+      address: int
+      count: int
+      slot: int
+      verify: bool
+    then:
+      - lambda: |-
+          const bool paired_refresh = !verify && (address == 160 || address == 220);
+          const uint32_t peer = paired_refresh ? id(write_generation)[slot + 1] : 0;
+          id(modbus_request).execute(3, address, count, slot, id(write_generation)[slot],
+            peer, verify, id(modbus_connection_epoch));
+
   - id: modbus_request
     mode: queued
     max_runs: 100
@@ -977,20 +960,20 @@ script:
       register_address: int
       argument: int
       slot: int
-      generation: int
-      peer_generation: int
+      generation: uint32_t
+      peer_generation: uint32_t
       verify: bool
-      epoch: int
+      epoch: uint32_t
     then:
       - if:
           condition:
-            lambda: return uint32_t(epoch) == id(modbus_connection_epoch);
+            lambda: return epoch == id(modbus_connection_epoch);
           then:
             - lambda: |-
                 id(modbus_active_address) = register_address;
                 id(modbus_active_slot) = slot;
-                id(modbus_active_generation) = uint32_t(generation);
-                id(modbus_active_peer_generation) = uint32_t(peer_generation);
+                id(modbus_active_generation) = generation;
+                id(modbus_active_peer_generation) = peer_generation;
                 id(modbus_active_verify) = verify;
                 id(modbus_request_done) = false;
             - if:
@@ -1009,10 +992,10 @@ script:
                       on_error: &modbus_request_error
                         - lambda: |-
                             id(modbus_request_done) = true;
-                            const uint16_t address = (uint16_t(request[1]) << 8) | request[2];
-                            id(inverter_1).set_online(true, request[0], address);
+                            const uint16_t register_address = (uint16_t(request[1]) << 8) | request[2];
+                            id(inverter_1).set_online(true, request[0], register_address);
                             ESP_LOGW("inverter", "Modbus FC%d register %u exception %u",
-                                     request[0], address, unsigned(exception_code));
+                                     request[0], register_address, unsigned(exception_code));
                       on_no_response: &modbus_request_retry !lambda |-
                         id(inverter_1).increment_non_response_count();
                         if (id(inverter_1).can_send()) return true;
@@ -1036,21 +1019,9 @@ script:
                             id(modbus_request_done) = true;
                             id(inverter_1).set_online(true, 6, id(modbus_active_address));
                             const int slot = id(modbus_active_slot);
-                            const uint32_t generation = id(modbus_active_generation);
-                            const uint32_t acknowledged_at = std::max<uint32_t>(1, millis());
-                            if (slot == -1 && generation == id(reg120_write_generation) &&
-                                id(reg120_write_pending)) {
-                              id(reg120_pending_since) = acknowledged_at;
-                            } else if (slot == -2 && generation == id(ac_charge_time_write_generation) &&
-                                       id(ac_charge_time_write_pending)) {
-                              id(ac_charge_time_pending_since) = acknowledged_at;
-                            } else if (slot == -3 && generation == id(ac_first_write_generation) &&
-                                       id(ac_first_write_pending)) {
-                              id(ac_first_pending_since) = acknowledged_at;
-                            } else if (slot >= 0 && slot < 7 &&
-                                       generation == id(config_write_generation)[slot] &&
-                                       id(config_write_pending)[slot]) {
-                              id(config_pending_since)[slot] = acknowledged_at;
+                            if (slot >= 0 && id(write_pending)[slot] &&
+                                id(modbus_active_generation) == id(write_generation)[slot]) {
+                              id(acknowledged_at)[slot] = std::max<uint32_t>(1, millis());
                             }
                 else:
                   - if:
@@ -1091,287 +1062,126 @@ script:
                             on_response:
                               - lambda: |-
                                   id(modbus_request_done) = true;
-                                  const uint16_t address = id(modbus_active_address);
-                                  id(inverter_1).set_online(true, 3, address);
-                                  if (values.empty() || values.size() > 2) return;
-                                  std::array<uint8_t, 4> bytes{};
-                                  for (size_t i = 0; i < values.size(); ++i) {
-                                    bytes[i * 2] = uint8_t(values[i] >> 8);
-                                    bytes[i * 2 + 1] = uint8_t(values[i]);
+                                  id(inverter_1).set_online(true, 3, id(modbus_active_address));
+                                  if (values.size() == 1 || values.size() == 2) {
+                                    id(process_readback).execute(values[0],
+                                      values.size() == 2 ? values[1] : 0, values.size());
                                   }
-                                  const std::span<const uint8_t> data(bytes.data(), values.size() * 2);
-                                  const uint32_t generation = id(modbus_active_generation);
-                                  const bool verify = id(modbus_active_verify);
-                                  if (address == 120) {
-                                    if (verify && generation != id(reg120_write_generation)) return;
-                                    if (generation == id(reg120_write_generation)) id(reg120_write_pending) = false;
-                                    id(reg120_verification_dispatch) = verify;
-                                    id(reg120).parse_and_publish(data);
-                                    id(reg120_verification_dispatch) = false;
-                                  } else if (address == 68) {
-                                    if (data.size() < 4) return;
-                                    if (verify && generation != id(ac_charge_time_write_generation)) return;
-                                    if (generation == id(ac_charge_time_write_generation)) id(ac_charge_time_write_pending) = false;
-                                    id(ac_charge_start_time_raw).parse_and_publish(data);
-                                    id(ac_charge_end_time_raw).parse_and_publish(data);
-                                  } else if (address == 152) {
-                                    if (data.size() < 4 || generation != id(ac_first_write_generation)) return;
-                                    id(ac_first_verification_dispatch) = true;
-                                    id(ac_first_schedule_raw).parse_and_publish(data);
-                                    id(ac_first_verification_dispatch) = false;
-                                  } else {
-                                    const int slot = id(modbus_active_slot);
-                                    if (slot < 0 || slot >= 7) return;
-                                    if (verify && generation != id(config_write_generation)[slot]) return;
-                                    if (generation == id(config_write_generation)[slot]) id(config_write_pending)[slot] = false;
-                                    if (!verify && (address == 160 || address == 220) && slot + 1 < 7 &&
-                                        id(modbus_active_peer_generation) == id(config_write_generation)[slot + 1]) {
-                                      id(config_write_pending)[slot + 1] = false;
-                                    }
-                                    switch (address) {
-                                      case 105: id(on_grid_eod_soc_raw).parse_and_publish(data); break;
-                                      case 125: id(discharge_cutoff_soc_raw).parse_and_publish(data); break;
-                                      case 160:
-                                        if (data.size() < 4) return;
-                                        id(ac_charge_start_raw).parse_and_publish(data);
-                                        id(ac_charge_stop_raw).parse_and_publish(data);
-                                        break;
-                                      case 168: id(ac_charge_cur_raw).parse_and_publish(data); break;
-                                      case 220:
-                                        if (data.size() < 4) return;
-                                        id(ac_couple_start_soc_raw).parse_and_publish(data);
-                                        id(ac_couple_end_soc_raw).parse_and_publish(data);
-                                        break;
-                                    }
-                                  }
+
             - wait_until:
                 lambda: return id(modbus_request_done);
 
-  # Snapshot and enqueue recovery in the same event-loop turn as on_online, so
-  # a new HA write cannot be accepted between generation capture and queueing.
-  # The queued request script orders recovery reads behind accepted writes.
-  # Single mode plus the final delay bounds batches on a flapping link.
+  - id: process_readback
+    parameters:
+      first: uint16_t
+      second: uint16_t
+      count: int
+    then:
+      - lambda: |-
+          const int address = id(modbus_active_address);
+          const int slot = id(modbus_active_slot);
+          const bool verify = id(modbus_active_verify);
+          const bool pair = address == 68 || address == 152 || address == 160 || address == 220;
+          if (slot < 0 || slot >= int(id(write_pending).size()) || count != (pair ? 2 : 1)) return;
+
+          // Never let an old verification clear a newer write. A recovery
+          // read may still supply a current value for the other half of a pair.
+          const bool current = id(modbus_active_generation) == id(write_generation)[slot];
+          if (verify && !current) return;
+          if (current && slot != ${ac_first_slot}) id(write_pending)[slot] = false;
+          if (!verify && (address == 160 || address == 220) &&
+              id(modbus_active_peer_generation) == id(write_generation)[slot + 1]) {
+            id(write_pending)[slot + 1] = false;
+          }
+
+          // Reuse the periodic sensors' validation and publication paths.
+          std::array<uint8_t, 4> bytes{};
+          put_be16(bytes.data(), first);
+          put_be16(bytes.data() + 2, second);
+          const std::span<const uint8_t> data(bytes.data(), count * 2);
+          switch (address) {
+            case 68:
+              id(ac_charge_start_time_raw).parse_and_publish(data);
+              id(ac_charge_end_time_raw).parse_and_publish(data);
+              break;
+            case 105: id(on_grid_eod_soc_raw).parse_and_publish(data); break;
+            case 120:
+              id(reg120_verification_dispatch) = verify;
+              id(reg120).parse_and_publish(data);
+              id(reg120_verification_dispatch) = false;
+              break;
+            case 125: id(discharge_cutoff_soc_raw).parse_and_publish(data); break;
+            case 152:
+              // The schedule reconciler needs the pending flag to compare both words.
+              id(ac_first_verification_dispatch) = true;
+              id(ac_first_schedule_raw).parse_and_publish(data);
+              id(ac_first_verification_dispatch) = false;
+              break;
+            case 160:
+              id(ac_charge_start_raw).parse_and_publish(data);
+              id(ac_charge_stop_raw).parse_and_publish(data);
+              break;
+            case 168: id(ac_charge_cur_raw).parse_and_publish(data); break;
+            case 220:
+              id(ac_couple_start_soc_raw).parse_and_publish(data);
+              id(ac_couple_end_soc_raw).parse_and_publish(data);
+              break;
+          }
+
+  # Queue the whole recovery batch synchronously behind accepted writes.
+  # Single mode and the delay rate-limit refreshes on a flapping link.
   - id: refresh_inverter_state
     mode: single
     then:
-      - lambda: |-
-          const uint32_t reg120_generation = id(reg120_write_generation);
-          const uint32_t charge_time_generation = id(ac_charge_time_write_generation);
-          const uint32_t ac_first_generation = id(ac_first_write_generation);
-          const auto config_generations = id(config_write_generation);
-
-          id(modbus_request).execute(3, 120, 1, -1,
-            int(reg120_generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(4, 4, 2, -4,
-            0, 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 68, 2, -2,
-            int(charge_time_generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 105, 1, 0,
-            int(config_generations[0]), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 125, 1, 1,
-            int(config_generations[1]), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 152, 2, -3,
-            int(ac_first_generation), 0, true, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 160, 2, 2,
-            int(config_generations[2]), int(config_generations[3]), false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 168, 1, 4,
-            int(config_generations[4]), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 220, 2, 5,
-            int(config_generations[5]), int(config_generations[6]), false, int(id(modbus_connection_epoch)));
-
+      - script.execute: {id: queue_readback, address: 120, count: 1, slot: "${mode_slot}", verify: false}
+      - script.execute:
+          id: modbus_request
+          function_code: 4
+          register_address: 4
+          argument: 2  # Battery voltage and SOC
+          slot: ${untracked}
+          generation: 0
+          peer_generation: 0
+          verify: false
+          epoch: !lambda return id(modbus_connection_epoch);
+      - script.execute: {id: queue_readback, address: 68, count: 2, slot: "${charge_time_slot}", verify: false}
+      - script.execute: {id: queue_readback, address: 105, count: 1, slot: 0, verify: false}
+      - script.execute: {id: queue_readback, address: 125, count: 1, slot: 1, verify: false}
+      - script.execute: {id: queue_readback, address: 152, count: 2, slot: "${ac_first_slot}", verify: true}
+      - script.execute: {id: queue_readback, address: 160, count: 2, slot: 2, verify: false}
+      - script.execute: {id: queue_readback, address: 168, count: 1, slot: 4, verify: false}
+      - script.execute: {id: queue_readback, address: 220, count: 2, slot: 5, verify: false}
       - delay: 30s
 
-  - id: request_ac_first_schedule
-    mode: restart
-    parameters:
-      start_time: int
-      end_time: int
-      all_day: bool
-    then:
-      - lambda: |-
-          const uint32_t generation = ++id(ac_first_write_generation);
-          id(ac_first_desired_on) = all_day;
-          id(ac_first_desired_start) = uint16_t(start_time);
-          id(ac_first_desired_end) = uint16_t(end_time);
-          id(ac_first_retry_count) = 0;
-          id(ac_first_write_pending) = true;
-          id(ac_first_pending_since) = 0;
-          id(ac_first).publish_state(all_day);
-          id(write_ac_first_schedule).execute(int(generation));
-
-  # Both time entities use the same single-word write and complete-pair
-  # readback. No delay: reserve the generation and queue both commands now.
-  - id: write_ac_charge_time
-    mode: restart
-    parameters:
-      slot: int
-      packed: int
-    then:
-      - lambda: |-
-          if (slot < 0 || slot > 1) return;
-          if (!id(ac_charge_time_valid)[0] || !id(ac_charge_time_valid)[1]) {
-            ESP_LOGW("charge_time", "Ignored %s-time change before window 1 was read",
-                     slot == 0 ? "start" : "end");
-            return;
-          }
-          id(ac_charge_time_shadow)[slot] = uint16_t(packed);
-          const uint32_t generation = ++id(ac_charge_time_write_generation);
-          id(ac_charge_time_write_pending) = true;
-          id(ac_charge_time_pending_since) = 0;
-          if (slot == 0) id(ac_charge_start_time).update();
-          else id(ac_charge_end_time).update();
-
-          id(modbus_request).execute(6, 68 + slot, packed, -2,
-            int(generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 68, 2, -2,
-            int(generation), 0, true, int(id(modbus_connection_epoch)));
-
-  - id: write_ac_first_schedule
-    mode: restart
-    parameters:
-      generation: int
-    then:
-      - lambda: |-
-          if (uint32_t(generation) != id(ac_first_write_generation) ||
-              !id(ac_first_write_pending)) return;
-
-          const uint16_t start_time = id(ac_first_desired_start);
-          const uint16_t end_time = id(ac_first_desired_end);
-
-          id(modbus_request).execute(6, 152, start_time, -3,
-            int(generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(6, 153, end_time, -3,
-            int(generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 152, 2, -3,
-            int(generation), 0, true, int(id(modbus_connection_epoch)));
-
-  - id: enforce_high_soc_charge_policy
-    mode: restart
-    then:
-      - if:
-          condition:
-            lambda: |-
-              if (!id(auto_disable_charge_based_on).state ||
-                  !id(reg120_shadow_valid) || isnan(id(bat_soc).state) ||
-                  id(bat_soc).state < 100.0f) {
-                return false;
-              }
-              const uint16_t mode = id(reg120_shadow) & 0x0E;
-              return mode == 0x02 || mode == 0x08 || mode == 0x0A;
-          then:
-            - logger.log: "Battery SOC is 100 percent; disabling time-based AC charging"
-            - select.set:
-                id: ac_charge_based_on
-                option: "Disabled"
-
-  # Shared dispatcher for the seven scalar configuration registers. Each
-  # caller reserves its own generation before invoking this queued script;
-  # stale queued work and stale verification replies are ignored safely.
-  - id: write_verified_config_word
-    mode: parallel
-    max_runs: 64
-    parameters:
-      slot: int
-      address: int
-      value: int
-      verify_address: int
-      verify_count: int
-      generation: int
-    then:
-      # Coalesce slider chatter for the same register before it reaches the
-      # Modbus queue; different settings can still proceed independently.
-      - delay: 50ms
-      - lambda: |-
-          if (slot < 0 || slot >= 7 ||
-              uint32_t(generation) != id(config_write_generation)[slot]) {
-            return;
-          }
-
-          id(modbus_request).execute(6, address, value, slot,
-            int(generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, verify_address, verify_count, slot,
-            int(generation), 0, true, int(id(modbus_connection_epoch)));
-
-  - id: write_reg120
-    mode: restart
-    then:
-      # Coalesce near-simultaneous changes to the two register-120 controls.
-      - delay: 50ms
-      - lambda: |-
-          // Entry points reserve pending only after a valid read. Do not
-          // cancel that already-accepted intent if an offline callback lands
-          // during this short debounce; queued intent is reconciled later.
-          if (!id(reg120_write_pending)) {
-            return;
-          }
-
-          const uint16_t desired = id(reg120_shadow);
-          const uint32_t generation = id(reg120_write_generation);
-
-          id(modbus_request).execute(6, 120, desired, -1,
-            int(generation), 0, false, int(id(modbus_connection_epoch)));
-          id(modbus_request).execute(3, 120, 1, -1,
-            int(generation), 0, true, int(id(modbus_connection_epoch)));
-          ESP_LOGD("reg120", "Queued generation=%u value=%u",
-                   (unsigned) generation, (unsigned) desired);
-
+# Recovery for writes that never received an acknowledgement
+# ------------------------------------------------------------------------
 interval:
   - interval: 10s
     then:
       - lambda: |-
-          static uint32_t reg120_seen_at = 0;
-          static uint32_t reg120_seen_generation = 0;
-          static uint32_t ac_first_seen_at = 0;
-          static uint32_t ac_first_seen_generation = 0;
-          static uint32_t charge_time_seen_at = 0;
-          static uint32_t charge_time_seen_generation = 0;
-          static std::array<uint32_t, 7> config_seen_at{};
-          static std::array<uint32_t, 7> config_seen_generation{};
-
-          const uint32_t now_raw = millis();
-          const uint32_t now = now_raw == 0 ? 1 : now_raw;
-          auto is_stuck = [now](bool pending, uint32_t acknowledged_at,
-                                uint32_t generation, uint32_t &seen_at,
-                                uint32_t &seen_generation) -> bool {
-            if (!pending || acknowledged_at != 0) {
-              seen_at = 0;
-              seen_generation = generation;
-              return false;
+          static std::array<uint32_t, 10> seen_at{};
+          static std::array<uint32_t, 10> seen_generation{};
+          const uint32_t now = std::max<uint32_t>(1, millis());
+          bool stuck = false;
+          for (size_t slot = 0; slot < id(write_pending).size(); ++slot) {
+            const uint32_t generation = id(write_generation)[slot];
+            if (!id(write_pending)[slot] || id(acknowledged_at)[slot] != 0) {
+              seen_at[slot] = 0;
+            } else if (seen_at[slot] == 0 || seen_generation[slot] != generation) {
+              seen_at[slot] = now;
+              seen_generation[slot] = generation;
+            } else if (now - seen_at[slot] >= ${write_timeout_ms}) {
+              seen_at[slot] = now;
+              stuck = true;
             }
-            if (seen_at == 0 || seen_generation != generation) {
-              seen_at = now;
-              seen_generation = generation;
-              return false;
-            }
-            if (now - seen_at < 30000) return false;
-            seen_at = now;  // rate-limit another tail recovery attempt
-            return true;
-          };
-
-          bool stuck = is_stuck(
-            id(reg120_write_pending), id(reg120_pending_since),
-            id(reg120_write_generation), reg120_seen_at,
-            reg120_seen_generation);
-          stuck = is_stuck(
-            id(ac_first_write_pending), id(ac_first_pending_since),
-            id(ac_first_write_generation), ac_first_seen_at,
-            ac_first_seen_generation) || stuck;
-          stuck = is_stuck(
-            id(ac_charge_time_write_pending), id(ac_charge_time_pending_since),
-            id(ac_charge_time_write_generation), charge_time_seen_at,
-            charge_time_seen_generation) || stuck;
-          for (uint8_t slot = 0; slot < 7; slot++) {
-            stuck = is_stuck(
-              id(config_write_pending)[slot], id(config_pending_since)[slot],
-              id(config_write_generation)[slot], config_seen_at[slot],
-              config_seen_generation[slot]) || stuck;
           }
-          if (stuck) {
-            id(refresh_inverter_state).execute();
-          }
+          if (stuck) id(refresh_inverter_state).execute();
 
+# AC charging and discharge modes — shared holding register 120
+# ------------------------------------------------------------------------
+# Keep both option lists in hardware bit-field order (charge bits 1–3,
+# discharge bits 4–5). Readback and writes use these same indices.
 select:
-
   - platform: template
     name: "AC Charge Based On"
     id: ac_charge_based_on
@@ -1390,48 +1200,28 @@ select:
             return;
           }
 
-          uint16_t option_bits = 0;
-          if (x == "According To Time") option_bits = 0x02;
-          else if (x == "According To Voltage") option_bits = 0x04;
-          else if (x == "According To SOC") option_bits = 0x06;
-          else if (x == "According To Voltage/Time") option_bits = 0x08;
-          else if (x == "According To SOC/Time") option_bits = 0x0A;
-          else if (x != "Disabled") return;
-
-          // Any enabled AC Charge method also requires AC First. Invoke the
-          // real switch action so registers 152/153 are written and verified;
-          // publish_state() alone would only change Home Assistant's display.
-          if (option_bits != 0 && !id(ac_first).state) {
-            id(ac_first).turn_on();
-            // The AC First action publishes synchronously only after its
-            // schedule is valid/confirmed. If it rejected the request, leave
-            // register 120 unchanged so the two controls cannot disagree.
-            if (!id(ac_first).state) {
-              ESP_LOGW("ac_charge_based_on",
-                       "Ignored enabled mode because AC First could not be turned on");
+          const auto option = id(ac_charge_based_on).index_of(x.c_str(), x.size());
+          if (!option.has_value()) return;
+          const uint16_t bits = uint16_t(*option << 1);
+          id(deferred_charge_bits) = 0;
+          if (bits != 0) {
+            if (!id(ac_first_schedule_valid)) {
+              ESP_LOGW("ac_charge_based_on", "Waiting for AC First window 1");
+              return;
+            }
+            if (!id(ac_first).state) id(ac_first).turn_on();
+            if (id(write_pending)[${ac_first_slot}] && id(ac_first_desired_on)) {
+              // A later selection replaces this request while the pair is pending.
+              id(deferred_charge_bits) = bits;
+              return;
+            }
+            if (!id(ac_first).state || id(write_pending)[${ac_first_slot}]) {
+              ESP_LOGW("ac_charge_based_on", "AC First could not be enabled");
               return;
             }
           }
-
-          const uint16_t current = id(reg120_shadow);
-          const uint16_t updated = (current & ~0x0E) | option_bits;
-          id(reg120_shadow) = updated;
-          ++id(reg120_write_generation);
-          id(reg120_write_pending) = true;
-          // Zero means accepted locally but not acknowledged yet. Ordinary
-          // polling must not reconcile it until the generation-specific FC06
-          // acknowledgement starts the confirmation timeout.
-          id(reg120_pending_since) = 0;
-          id(ac_charge_based_on).publish_state(x);
-          id(write_reg120).execute();
-          // A newly requested time-bearing mode must be checked immediately
-          // at high SOC. Disabled/non-time modes must not recursively restart
-          // the policy that selected them.
-          if (option_bits == 0x02 || option_bits == 0x08 || option_bits == 0x0A) {
-            id(enforce_high_soc_charge_policy).execute();
-          }
-          ESP_LOGD("ac_charge_based_on", "reg120 shadow=%u, writing=%u",
-                   (unsigned) current, (unsigned) updated);
+          id(update_mode).execute(${charge_mask}, bits);
+          if (bits != 0) id(enforce_high_soc_charge_policy).execute();
 
   - platform: template
     name: "Discharge Control"
@@ -1448,23 +1238,14 @@ select:
             return;
           }
 
-          uint16_t option_bits = 0;
-          if (x == "According To SOC") option_bits = 0x10;
-          else if (x == "According To Both") option_bits = 0x20;
-          else if (x != "According To Voltage") return;
+          const auto option = id(discharge_control).index_of(x.c_str(), x.size());
+          if (option.has_value()) id(update_mode).execute(${discharge_mask}, *option << 4);
 
-          const uint16_t current = id(reg120_shadow);
-          const uint16_t updated = (current & ~0x30) | option_bits;
-          id(reg120_shadow) = updated;
-          ++id(reg120_write_generation);
-          id(reg120_write_pending) = true;
-          id(reg120_pending_since) = 0;
-          id(discharge_control).publish_state(x);
-          id(write_reg120).execute();
-          ESP_LOGD("discharge_control", "reg120 shadow=%u, writing=%u",
-                   (unsigned) current, (unsigned) updated);
-
+# AC First all-day override and automatic charge policy
+# ------------------------------------------------------------------------
 switch:
+  - platform: restart
+    name: "Restart"
 
   - platform: template
     name: "Auto Disable Time-Based AC Charge at 100%"
@@ -1472,10 +1253,7 @@ switch:
     entity_category: config
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
-    turn_on_action:
-      # Template-switch optimism publishes after this action. Publish first so
-      # the policy can see the new state immediately, then re-check SOC.
-      - lambda: id(auto_disable_charge_based_on).publish_state(true);
+    on_turn_on:
       - script.execute: enforce_high_soc_charge_policy
 
   - platform: template
@@ -1489,306 +1267,111 @@ switch:
             ESP_LOGW("ac_first", "Ignored change before AC First window 1 was read");
             return;
           }
-          // Window 1: start 00:00 (reg 152), end 23:59 (reg 153).
-          const bool custom_window =
-            !(id(ac_first_current_start) == 0x0000 &&
-              (id(ac_first_current_end) == 0x0000 ||
-               id(ac_first_current_end) == 0x3B17));
+          const uint16_t start = id(ac_first_current_start);
+          const uint16_t end = id(ac_first_current_end);
+          const bool custom_window = start != 0 || (end != 0 && end != ${all_day_end});
           if (custom_window && !id(ac_first_pair_fault)) {
             if (id(ac_first_custom_stable_samples) < 2 ||
-                id(ac_first_current_start) != id(ac_first_custom_candidate_start) ||
-                id(ac_first_current_end) != id(ac_first_custom_candidate_end)) {
+                start != id(ac_first_custom_candidate_start) ||
+                end != id(ac_first_custom_candidate_end)) {
               ESP_LOGW("ac_first", "Custom window is still being confirmed; try All Day again after the next poll");
               return;
             }
-            id(ac_first_saved_start) = id(ac_first_current_start);
-            id(ac_first_saved_end) = id(ac_first_current_end);
+            id(ac_first_saved_start) = start;
+            id(ac_first_saved_end) = end;
             id(ac_first_restore_available) = true;
-          } else if (id(ac_first_current_start) == 0x0000 &&
-                     id(ac_first_current_end) == 0x0000) {
+          } else if (start == 0 && end == 0) {
             id(ac_first_restore_available) = false;
           }
-          id(request_ac_first_schedule).execute(0x0000, 0x3B17, true);
+          id(request_ac_first_schedule).execute(0x0000, ${all_day_end}, true);
     turn_off_action:
-      - lambda: |-
-          if (!id(ac_first_schedule_valid)) {
-            ESP_LOGW("ac_first", "Ignored change before AC First window 1 was read");
-            return;
-          }
-          if (!id(ac_first).state) {
-            ESP_LOGW("ac_first", "Window 1 is not the all-day schedule; leaving it unchanged");
-            return;
-          }
-          // Restore a custom schedule that this control temporarily replaced;
-          // otherwise disable window 1. Windows 2/3 and AC Charge are separate
-          // inverter features and are intentionally left unchanged.
-          id(request_ac_first_schedule).execute(
-            id(ac_first_restore_available) ? id(ac_first_saved_start) : 0x0000,
-            id(ac_first_restore_available) ? id(ac_first_saved_end) : 0x0000, false);
+      - choose:
+          - if:
+              lambda: return !id(ac_first_schedule_valid);
+            then:
+              - logger.log:
+                  level: WARN
+                  tag: ac_first
+                  format: "Ignored change before AC First window 1 was read"
+          - if:
+              switch.is_off: ac_first
+            then:
+              - logger.log:
+                  level: WARN
+                  tag: ac_first
+                  format: "Window 1 is not the all-day schedule, leaving it unchanged"
+          - else:
+              - script.execute: restore_or_clear_ac_first
 
-  - platform: restart
-    name: "Restart"
-
+# Numeric settings — limits and paired SOC constraints
+# ------------------------------------------------------------------------
 number:
-
-  - platform: template
+  - <<: *setting
     name: "On Grid EOD SOC"
     id: on_grid_eod_soc
-    entity_category: config
     unit_of_measurement: "%"
     min_value: 0
     max_value: 90
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[0]) return {};
-      return float(id(config_shadow)[0]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[0] || !id(config_valid)[1]) {
-            ESP_LOGW("settings", "Ignored EOD change before both EOD/Cut-off values were read");
-            return;
-          }
-          if (id(config_write_pending)[1]) {
-            ESP_LOGW("settings", "Wait for the EOD/Cut-off SOC write to be confirmed");
-            id(on_grid_eod_soc).update();
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          if (id(config_valid)[1] && desired < id(config_shadow)[1]) {
-            ESP_LOGW("settings", "Rejected On Grid EOD SOC %u: it must be at least Cut-off %u",
-                     desired, id(config_shadow)[1]);
-            id(on_grid_eod_soc).update();
-            return;
-          }
-          id(config_shadow)[0] = desired;
-          const uint32_t generation = ++id(config_write_generation)[0];
-          id(config_write_pending)[0] = true;
-          id(config_pending_since)[0] = 0;
-          id(on_grid_eod_soc).update();
-          id(write_verified_config_word).execute(0, 105, desired, 105, 1,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(0, x, id(on_grid_eod_soc));
 
-  - platform: template
+  - <<: *setting
     name: "Discharge Cut-off SOC"
     id: discharge_cutoff_soc
-    entity_category: config
     unit_of_measurement: "%"
     min_value: 0
     max_value: 90
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[1]) return {};
-      return float(id(config_shadow)[1]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[0] || !id(config_valid)[1]) {
-            ESP_LOGW("settings", "Ignored Cut-off change before both EOD/Cut-off values were read");
-            return;
-          }
-          if (id(config_write_pending)[0]) {
-            ESP_LOGW("settings", "Wait for the EOD/Cut-off SOC write to be confirmed");
-            id(discharge_cutoff_soc).update();
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          if (id(config_valid)[0] && desired > id(config_shadow)[0]) {
-            ESP_LOGW("settings", "Rejected Discharge Cut-off SOC %u: it must not exceed EOD %u",
-                     desired, id(config_shadow)[0]);
-            id(discharge_cutoff_soc).update();
-            return;
-          }
-          id(config_shadow)[1] = desired;
-          const uint32_t generation = ++id(config_write_generation)[1];
-          id(config_write_pending)[1] = true;
-          id(config_pending_since)[1] = 0;
-          id(discharge_cutoff_soc).update();
-          id(write_verified_config_word).execute(1, 125, desired, 125, 1,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(1, x, id(discharge_cutoff_soc));
 
-  - platform: template
+  - <<: *setting
     name: "AC Charge Start"
     id: ac_charge_start
-    entity_category: config
     unit_of_measurement: "%"
     min_value: 1
     max_value: 90
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[2]) return {};
-      return float(id(config_shadow)[2]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[2] || !id(config_valid)[3]) {
-            ESP_LOGW("settings", "Ignored AC Charge Start before both Start/Stop values were read");
-            return;
-          }
-          if (id(config_write_pending)[3]) {
-            ESP_LOGW("settings", "Wait for the AC Charge Start/Stop write to be confirmed");
-            id(ac_charge_start).update();
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          if (id(config_valid)[3] && desired >= id(config_shadow)[3]) {
-            ESP_LOGW("settings", "Rejected AC Charge Start %u: it must be below Stop %u",
-                     desired, id(config_shadow)[3]);
-            id(ac_charge_start).update();
-            return;
-          }
-          id(config_shadow)[2] = desired;
-          const uint32_t generation = ++id(config_write_generation)[2];
-          id(config_write_pending)[2] = true;
-          id(config_pending_since)[2] = 0;
-          id(ac_charge_start).update();
-          id(write_verified_config_word).execute(2, 160, desired, 160, 2,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(2, x, id(ac_charge_start));
 
-  - platform: template
+  - <<: *setting
     name: "AC Charge Stop"
     id: ac_charge_stop
-    entity_category: config
     unit_of_measurement: "%"
     min_value: 20
     max_value: 100
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[3]) return {};
-      return float(id(config_shadow)[3]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[2] || !id(config_valid)[3]) {
-            ESP_LOGW("settings", "Ignored AC Charge Stop before both Start/Stop values were read");
-            return;
-          }
-          if (id(config_write_pending)[2]) {
-            ESP_LOGW("settings", "Wait for the AC Charge Start/Stop write to be confirmed");
-            id(ac_charge_stop).update();
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          if (id(config_valid)[2] && desired <= id(config_shadow)[2]) {
-            ESP_LOGW("settings", "Rejected AC Charge Stop %u: it must be above Start %u",
-                     desired, id(config_shadow)[2]);
-            id(ac_charge_stop).update();
-            return;
-          }
-          id(config_shadow)[3] = desired;
-          const uint32_t generation = ++id(config_write_generation)[3];
-          id(config_write_pending)[3] = true;
-          id(config_pending_since)[3] = 0;
-          id(ac_charge_stop).update();
-          id(write_verified_config_word).execute(3, 161, desired, 160, 2,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(3, x, id(ac_charge_stop));
 
-  - platform: template
+  - <<: *setting
     name: "AC Charge Current"
     id: ac_charge_cur
-    entity_category: config
     unit_of_measurement: "A"
     min_value: 0
     max_value: 125
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[4]) return {};
-      return float(id(config_shadow)[4]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[4]) {
-            ESP_LOGW("settings", "Ignored AC Charge Current before register 168 was read");
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          id(config_shadow)[4] = desired;
-          const uint32_t generation = ++id(config_write_generation)[4];
-          id(config_write_pending)[4] = true;
-          id(config_pending_since)[4] = 0;
-          id(ac_charge_cur).update();
-          id(write_verified_config_word).execute(4, 168, desired, 168, 1,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(4, x, id(ac_charge_cur));
 
-  - platform: template
+  - <<: *setting
     name: "AC Couple Start SOC"
     id: ac_couple_start_soc
-    entity_category: config
     unit_of_measurement: "%"
     min_value: 0
-    # The 6000XP manual allows 0-101 and recommends 99/100 for frequency shift.
     max_value: 101
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[5]) return {};
-      return float(id(config_shadow)[5]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[5] || !id(config_valid)[6]) {
-            ESP_LOGW("settings", "Ignored AC Couple Start before both Start/End values were read");
-            return;
-          }
-          if (id(config_write_pending)[6]) {
-            ESP_LOGW("settings", "Wait for the AC Couple Start/End write to be confirmed");
-            id(ac_couple_start_soc).update();
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          if (id(config_valid)[6] && desired >= id(config_shadow)[6]) {
-            ESP_LOGW("settings", "Rejected AC Couple Start SOC %u: it must be below End %u",
-                     desired, id(config_shadow)[6]);
-            id(ac_couple_start_soc).update();
-            return;
-          }
-          id(config_shadow)[5] = desired;
-          const uint32_t generation = ++id(config_write_generation)[5];
-          id(config_write_pending)[5] = true;
-          id(config_pending_since)[5] = 0;
-          id(ac_couple_start_soc).update();
-          id(write_verified_config_word).execute(5, 220, desired, 220, 2,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(5, x, id(ac_couple_start_soc));
 
-  - platform: template
+  - <<: *setting
     name: "AC Couple End SOC"
     id: ac_couple_end_soc
-    entity_category: config
     unit_of_measurement: "%"
     min_value: 0
     max_value: 101
-    step: 1
-    update_interval: never
-    lambda: |-
-      if (!id(config_valid)[6]) return {};
-      return float(id(config_shadow)[6]);
     set_action:
-      - lambda: |-
-          if (!id(config_valid)[5] || !id(config_valid)[6]) {
-            ESP_LOGW("settings", "Ignored AC Couple End before both Start/End values were read");
-            return;
-          }
-          if (id(config_write_pending)[5]) {
-            ESP_LOGW("settings", "Wait for the AC Couple Start/End write to be confirmed");
-            id(ac_couple_end_soc).update();
-            return;
-          }
-          const uint16_t desired = uint16_t(lroundf(x));
-          if (id(config_valid)[5] && desired <= id(config_shadow)[5]) {
-            ESP_LOGW("settings", "Rejected AC Couple End SOC %u: it must be above Start %u",
-                     desired, id(config_shadow)[5]);
-            id(ac_couple_end_soc).update();
-            return;
-          }
-          id(config_shadow)[6] = desired;
-          const uint32_t generation = ++id(config_write_generation)[6];
-          id(config_write_pending)[6] = true;
-          id(config_pending_since)[6] = 0;
-          id(ac_couple_end_soc).update();
-          id(write_verified_config_word).execute(6, 221, desired, 220, 2,
-                                                  int(generation));
+      - lambda: id(handle_config_write).execute(6, x, id(ac_couple_end_soc));
 
+# Uptime, working mode, and diagnostic messages
+# ------------------------------------------------------------------------
 text_sensor:
-
   - platform: uptime
     name: "Uptime"
     icon: mdi:clock-outline
@@ -1800,18 +1383,6 @@ text_sensor:
       hours: "h"
       minutes: "m"
 
-  - platform: template
-    name: "Inverter Modbus Status"
-    id: inverter_modbus_status
-    entity_category: diagnostic
-    icon: "mdi:transit-connection-variant"
-
-  - platform: template
-    name: "AC First Window 1 Status"
-    id: ac_first_window1_status
-    entity_category: diagnostic
-    icon: "mdi:calendar-clock"
-
   - platform: modbus_controller
     modbus_controller_id: inverter_1
     name: "Working Mode"
@@ -1819,79 +1390,69 @@ text_sensor:
     register_type: read
     address: 0
     raw_encode: HEXBYTES
-    lambda: |-
-      auto call = id(led).turn_on();
-      if (x == "0000") {
-        call.set_rgb(1, 1, 0);
-        call.perform();
-        return std::string("Standby");
-      }
-      if (x == "0001") {
-        call.set_rgb(1, 0, 0);
-        call.perform();
-        return std::string("Fault");
-      }
-      if (x == "0002") {
-        call.set_rgb(1, 1, 0);
-        call.perform();
-        return std::string("Firmware Updating");
-      }
-      if (x == "0008") {
-        call.set_rgb(0, 0, 1);
-        call.perform();
-        return std::string("PV Charge");
-      }
-      if (x == "0010") {
-        call.set_rgb(0, 1, 0);
-        call.perform();
-        return std::string("Battery On-Grid");
-      }
-      if (x == "0011") {
-        call.set_rgb(1, 1, 0);
-        call.perform();
-        return std::string("Bypass");
-      }
-      if (x == "00c0") {
-        call.set_rgb(0, 0, 1);
-        call.perform();
-        return std::string("PV & Battery Off-Grid");
-      }
-      if (x == "0014") {
-        call.set_rgb(0, 1, 0);
-        call.perform();
-        return std::string("PV & Battery On-Grid");
-      }
-      if (x == "0019") {
-        call.set_rgb(0, 1, 0);
-        call.perform();
-        return std::string("PV Charge + Bypass");
-      }
-      if (x == "0020") {
-        call.set_rgb(0, 1, 0);
-        call.perform();
-        return std::string("AC Charge");
-      }
-      if (x == "0040") {
-        call.set_rgb(0, 0, 1);
-        call.perform();
-        return std::string("Battery Off-Grid");
-      }
-      if (x == "0080") {
-        call.set_rgb(0, 0, 1);
-        call.perform();
-        return std::string("PV Off-Grid");
-      }
-      if (x == "0088") {
-        call.set_rgb(0, 0, 1);
-        call.perform();
-        return std::string("PV Charge Off-Grid");
-      }
-      return x;
+    filters:
+      - map:
+          - {from: "0000", to: &mode_standby "Standby"}
+          - {from: "0001", to: &mode_fault "Fault"}
+          - {from: "0002", to: &mode_updating "Firmware Updating"}
+          - {from: "0008", to: &mode_pv_charge "PV Charge"}
+          - {from: "0010", to: &mode_battery_grid "Battery On-Grid"}
+          - {from: "0011", to: &mode_bypass "Bypass"}
+          - {from: "00c0", to: &mode_pv_battery_off_grid "PV & Battery Off-Grid"}
+          - {from: "0014", to: &mode_pv_battery_grid "PV & Battery On-Grid"}
+          - {from: "0019", to: &mode_pv_bypass "PV Charge + Bypass"}
+          - {from: "0020", to: &mode_ac_charge "AC Charge"}
+          - {from: "0040", to: &mode_battery_off_grid "Battery Off-Grid"}
+          - {from: "0080", to: &mode_pv_off_grid "PV Off-Grid"}
+          - {from: "0088", to: &mode_pv_charge_off_grid "PV Charge Off-Grid"}
+    # Match the published mode. Unknown codes pass through and leave the LED alone.
+    on_value:
+      - choose:
+          - if:
+              text_sensor.state: {id: state, state: *mode_fault}
+            then:
+              - light.turn_on: {id: led, red: 100%, green: 0%, blue: 0%}
+          - if:
+              or:
+                - text_sensor.state: {id: state, state: *mode_standby}
+                - text_sensor.state: {id: state, state: *mode_updating}
+                - text_sensor.state: {id: state, state: *mode_bypass}
+            then:
+              - light.turn_on: {id: led, red: 100%, green: 100%, blue: 0%}
+          - if:
+              or:
+                - text_sensor.state: {id: state, state: *mode_battery_grid}
+                - text_sensor.state: {id: state, state: *mode_pv_battery_grid}
+                - text_sensor.state: {id: state, state: *mode_pv_bypass}
+                - text_sensor.state: {id: state, state: *mode_ac_charge}
+            then:
+              - light.turn_on: {id: led, red: 0%, green: 100%, blue: 0%}
+          - if:
+              or:
+                - text_sensor.state: {id: state, state: *mode_pv_charge}
+                - text_sensor.state: {id: state, state: *mode_pv_battery_off_grid}
+                - text_sensor.state: {id: state, state: *mode_battery_off_grid}
+                - text_sensor.state: {id: state, state: *mode_pv_off_grid}
+                - text_sensor.state: {id: state, state: *mode_pv_charge_off_grid}
+            then:
+              - light.turn_on: {id: led, red: 0%, green: 0%, blue: 100%}
 
+  - platform: template
+    name: "AC First Window 1 Status"
+    id: ac_first_window1_status
+    entity_category: diagnostic
+    icon: "mdi:calendar-clock"
+
+  - platform: template
+    name: "Inverter Modbus Status"
+    id: inverter_modbus_status
+    entity_category: diagnostic
+    icon: "mdi:transit-connection-variant"
+
+
+# AC Charge window 1 start and end times
+# ------------------------------------------------------------------------
 datetime:
-  # 6000XP AC Charge window 1 (holding 68=start, 69=end). These are
-  # read-backed time entities; changing either word is followed by a read of
-  # the complete pair so Home Assistant reflects what the inverter accepted.
   - platform: template
     type: time
     name: "AC Charge Start Time 1"
@@ -1901,16 +1462,9 @@ datetime:
     lambda: |-
       if (!id(ac_charge_time_valid)[0]) return {};
       const uint16_t raw = id(ac_charge_time_shadow)[0];
-      const uint8_t hour = raw & 0xFF;
-      const uint8_t minute = raw >> 8;
-      if (hour > 23 || minute > 59) {
-        ESP_LOGW("charge_time", "Invalid register 68 value 0x%04X", raw);
-        return {};
-      }
       ESPTime result{};
-      result.hour = hour;
-      result.minute = minute;
-      result.second = 0;
+      result.hour = raw & 0xFF;
+      result.minute = raw >> 8;
       return result;
     set_action:
       - lambda: |-
@@ -1927,16 +1481,9 @@ datetime:
     lambda: |-
       if (!id(ac_charge_time_valid)[1]) return {};
       const uint16_t raw = id(ac_charge_time_shadow)[1];
-      const uint8_t hour = raw & 0xFF;
-      const uint8_t minute = raw >> 8;
-      if (hour > 23 || minute > 59) {
-        ESP_LOGW("charge_time", "Invalid register 69 value 0x%04X", raw);
-        return {};
-      }
       ESPTime result{};
-      result.hour = hour;
-      result.minute = minute;
-      result.second = 0;
+      result.hour = raw & 0xFF;
+      result.minute = raw >> 8;
       return result;
     set_action:
       - lambda: |-
@@ -1944,6 +1491,8 @@ datetime:
             (uint16_t(x.minute) << 8) | uint16_t(x.hour);
           id(write_ac_charge_time).execute(1, packed);
 
+# NTP and inverter clock synchronization
+# ------------------------------------------------------------------------
 time:
   - platform: sntp
     id: ha_time
@@ -1960,8 +1509,10 @@ time:
       then:
         - button.press: sync_time
 
-button:
 
+# Restore/clear AC First window 1 and sync inverter time
+# ------------------------------------------------------------------------
+button:
   - platform: template
     id: restore_saved_ac_first_window1
     name: "Restore Saved AC First Window 1"
@@ -1969,14 +1520,16 @@ button:
     icon: "mdi:backup-restore"
     on_press:
       then:
-        - lambda: |-
-            if (!id(ac_first_schedule_valid) ||
-                !id(ac_first_restore_available)) {
-              ESP_LOGW("ac_first", "No confirmed saved AC First window 1 to restore");
-              return;
-            }
-            id(request_ac_first_schedule).execute(
-              id(ac_first_saved_start), id(ac_first_saved_end), false);
+        - if:
+            condition:
+              lambda: return id(ac_first_schedule_valid) && id(ac_first_restore_available);
+            then:
+              - script.execute: restore_or_clear_ac_first
+            else:
+              - logger.log:
+                  level: WARN
+                  tag: ac_first
+                  format: "No confirmed saved AC First window 1 to restore"
 
   - platform: template
     id: clear_ac_first_window1
@@ -1985,12 +1538,20 @@ button:
     icon: "mdi:calendar-remove"
     on_press:
       then:
-        - lambda: |-
-            if (!id(ac_first_schedule_valid)) {
-              ESP_LOGW("ac_first", "Ignored clear before AC First window 1 was read");
-              return;
-            }
-            id(request_ac_first_schedule).execute(0x0000, 0x0000, false);
+        - if:
+            condition:
+              lambda: return id(ac_first_schedule_valid);
+            then:
+              - script.execute:
+                  id: request_ac_first_schedule
+                  start_time: 0
+                  end_time: 0
+                  all_day: false
+            else:
+              - logger.log:
+                  level: WARN
+                  tag: ac_first
+                  format: "Ignored clear before AC First window 1 was read"
 
   - platform: template
     id: sync_time
@@ -2000,22 +1561,10 @@ button:
         - lambda: |-
             auto now = id(ha_time).now();
             if (!now.is_valid()) return;
-            uint8_t month           = now.month;
-            uint8_t yearLastTwoDigits = now.year % 100;
-            uint8_t hour            = now.hour;
-            uint8_t day             = now.day_of_month;
-            uint8_t second          = now.second;
-            uint8_t minute          = now.minute;
-
-            uint16_t monthYear    = (month  << 8) | yearLastTwoDigits;
-            uint16_t hourDay      = (hour   << 8) | day;
-            uint16_t secondMinute = (second << 8) | minute;
-
-            // Keep all three words from the same captured timestamp.
-            id(modbus_request).execute(6, 12, monthYear, -4,
-              0, 0, false, int(id(modbus_connection_epoch)));
-            id(modbus_request).execute(6, 13, hourDay, -4,
-              0, 0, false, int(id(modbus_connection_epoch)));
-            id(modbus_request).execute(6, 14, secondMinute, -4,
-              0, 0, false, int(id(modbus_connection_epoch)));
-
+            // All three registers must describe the same captured timestamp.
+            const uint16_t month_year = (now.month << 8) | (now.year % 100);
+            const uint16_t hour_day = (now.hour << 8) | now.day_of_month;
+            const uint16_t second_minute = (now.second << 8) | now.minute;
+            id(queue_write).execute(12, month_year, ${untracked});
+            id(queue_write).execute(13, hour_day, ${untracked});
+            id(queue_write).execute(14, second_minute, ${untracked});
