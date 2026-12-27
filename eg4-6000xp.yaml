@@ -529,6 +529,24 @@ sensor:
                              uint16_t(data[offset + 1]);
       const uint16_t end = (uint16_t(data[offset + 2]) << 8) |
                            uint16_t(data[offset + 3]);
+      // Reject malformed packed times before they can become restore targets.
+      const auto valid_time = [](uint16_t word) {
+        return (word & 0xFF) <= 23 && (word >> 8) <= 59;
+      };
+      if (!valid_time(start) || !valid_time(end)) {
+        ESP_LOGW("ac_first", "Invalid window 0x%04X to 0x%04X", start, end);
+        id(ac_first_custom_stable_samples) = 0;
+        id(ac_first_schedule_valid) = false;
+        id(deferred_charge_bits) = 0;
+        return NAN;
+      }
+      // Older firmware may have persisted an invalid pair. Check it before
+      // making the restore action available after boot or reconnect.
+      if (id(ac_first_restore_available) &&
+          (!valid_time(id(ac_first_saved_start)) || !valid_time(id(ac_first_saved_end)))) {
+        ESP_LOGW("ac_first", "Ignoring invalid saved window");
+        id(ac_first_restore_available) = false;
+      }
       id(ac_first_current_start) = start;
       id(ac_first_current_end) = end;
       return 1.0f;  // Both words were received.
@@ -563,13 +581,12 @@ sensor:
 script:
   - id: mark_online
     then:
-      - binary_sensor.template.publish:
-          id: inverter_modbus_online
-          state: ON
-      - text_sensor.template.publish:
-          id: inverter_modbus_status
-          state: !lambda |-
-            return id(ac_first_pair_fault) ? "Online - AC First window mismatch" : "Online";
+      - lambda: |-
+          if (!id(inverter_modbus_online).has_state() || !id(inverter_modbus_online).state)
+            id(inverter_modbus_online).publish_state(true);
+          const char *status = id(ac_first_pair_fault) ? "Online - AC First window mismatch" : "Online";
+          if (id(inverter_modbus_status).get_state() != status)
+            id(inverter_modbus_status).publish_state(status);
 
   - id: handle_config_read
     parameters: &config_parameters
@@ -654,7 +671,7 @@ script:
           id(acknowledged_at)[slot] = 0;
           control->publish_state(id(config_shadow)[slot]);
           id(write_verified_config_word).execute(slot, setting.address, desired,
-            setting.verify_address, setting.count, generation);
+            setting.verify_address, setting.count, generation, id(modbus_connection_epoch));
 
   - id: write_verified_config_word
     mode: parallel
@@ -666,12 +683,13 @@ script:
       verify_address: int
       verify_count: int
       generation: uint32_t
+      epoch: uint32_t
     then:
       # Coalesce slider chatter for the same register before it reaches the
       # Modbus queue; different settings can still proceed independently.
       - delay: 50ms
       - lambda: |-
-          if (slot < 0 || slot >= 7 ||
+          if (epoch != id(modbus_connection_epoch) || slot < 0 || slot >= 7 ||
               generation != id(write_generation)[slot]) {
             return;
           }
@@ -715,15 +733,17 @@ script:
             id(ac_charge_based_on).publish_state(size_t(bits >> 1));
           else
             id(discharge_control).publish_state(size_t(bits >> 4));
-          id(write_reg120).execute();
+          id(write_reg120).execute(id(modbus_connection_epoch));
 
   - id: write_reg120
     mode: restart
+    parameters:
+      epoch: uint32_t
     then:
       # Coalesce near-simultaneous changes to the two register-120 controls.
       - delay: 50ms
       - lambda: |-
-          if (!id(write_pending)[${mode_slot}]) return;
+          if (epoch != id(modbus_connection_epoch) || !id(write_pending)[${mode_slot}]) return;
           id(queue_write).execute(120, id(reg120_shadow), ${mode_slot});
           id(queue_readback).execute(120, 1, ${mode_slot}, true);
 
@@ -1502,7 +1522,12 @@ time:
       - 10.6.10.4
     on_time_sync:
       then:
-        - button.press: sync_time
+        # Set the clock on first sync after boot, then use the hourly timer.
+        - lambda: |-
+            static bool initial_sync_done = false;
+            if (initial_sync_done) return;
+            initial_sync_done = true;
+            id(sync_time).press();
     on_time:
       seconds: 0
       minutes: 0
