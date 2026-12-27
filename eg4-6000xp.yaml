@@ -42,7 +42,7 @@ logger:
 api:
   reboot_timeout: 0s
   encryption:
-    key: ••••••••
+    key: "sk3Mj3R0oEgR8iFS0TcuLyqFN8pv1+CZ4I6eZ3NmBNA="
 
 ota:
   - platform: esphome
@@ -84,18 +84,60 @@ modbus:
     # The inverter normally answers much faster than ESPHome's conservative
     # default; explicit values keep writes from waiting several seconds.
     send_wait_time: 500ms
-    turnaround_time: 200ms
+    turnaround_time: 100ms
+
+# One RTU transaction at a time. Watch the wire so diagnostics include both
+# periodic polls and one-shot reads/writes. All requests here use five-byte PDUs.
+modbus_monitor:
+  - modbus_id: modbus_inverter_1
+    on_request:
+      - lambda: |-
+          if (address != 1 || request.size() != 5) return;
+          // A new transmission without a reply means the previous one timed out.
+          // A retry can follow other queued reads, so match the complete PDU.
+          if (id(mb_waiting)) {
+            ++id(mb_timeouts);
+            id(mb_unanswered).push_back(id(mb_request_key));
+          }
+          uint64_t key = 0;
+          for (uint8_t byte : request) key = (key << 8) | byte;
+          auto &missed = id(mb_unanswered);
+          auto it = std::find(missed.begin(), missed.end(), key);
+          if (it != missed.end()) {
+            ++id(mb_retries);
+            missed.erase(it);
+          }
+          id(mb_request_key) = key;
+          id(mb_waiting) = true;
+          id(mb_sent_ms) = millis();
+    on_response:
+      - lambda: |-
+          if (address != 1 || !id(mb_waiting)) return;
+          id(mb_waiting) = false;
+          if (response.empty() || response[0] != request[0]) return;
+          const uint32_t now = millis();
+          id(mb_response_ms) = now - id(mb_sent_ms);
+          const auto clock_now = id(ha_time).now();
+          if (clock_now.is_valid()) id(mb_last_success) = clock_now.timestamp;
+
+          // Only complete a cycle after all four fast FC04 ranges replied.
+          if (request[0] != 4 || request[1] != 0 || !id(mb_fast_pending)) return;
+          const uint8_t reg = request[2];
+          const uint8_t bit = reg == 0 ? 1 : reg == 4 ? 2 : reg == 10 ? 4 : reg == 153 ? 8 : 0;
+          id(mb_fast_pending) &= ~bit;
+          if (!id(mb_fast_pending)) id(mb_cycle_ms) = now - id(mb_cycle_start);
 
 
 # Inverter communication and outage recovery
 # ------------------------------------------------------------------------
 modbus_controller:
   - address: 1
-    update_interval: 15s
+    # The shared 3s interval below drives all three groups.
+    update_interval: never
     modbus_id: modbus_inverter_1
     id: inverter_1
     max_cmd_retries: 2
-    offline_skip_updates: 2
+    offline_skip_updates: 14  # One probe per 15 ticks (45s), as before.
     on_offline:
       then:
         - logger.log:
@@ -111,6 +153,14 @@ modbus_controller:
             state: !lambda |-
               return str_sprintf("Offline: FC%d register %d", function_code, address);
 
+        # The terminal timeout has no subsequent retry to observe.
+        - lambda: |-
+            if (id(mb_waiting)) ++id(mb_timeouts);
+            id(mb_waiting) = false;
+            id(mb_unanswered).clear();
+            id(mb_fast_pending) = 0;
+            id(mb_cycle_ms) = NAN;
+            id(mb_response_ms) = NAN;
         # Reject writes until the recovery read has refreshed the cached values.
         - globals.set: {id: reg120_shadow_valid, value: "false"}
         - globals.set: {id: ac_first_schedule_valid, value: "false"}
@@ -149,7 +199,28 @@ modbus_controller:
         - text_sensor.template.publish:
             id: inverter_modbus_status
             state: "Online - refreshing state"
+        - lambda: |-
+            // Reset both secondary retry budgets after a successful probe.
+            id(inverter_modes).set_online(true, function_code, address);
+            id(inverter_settings).set_online(true, function_code, address);
         - script.execute: refresh_inverter_state
+
+  # All groups share one physical address. Route failures through the same
+  # outage handler and let only the fast controller probe during an outage.
+  - id: inverter_modes
+    address: 1
+    modbus_id: modbus_inverter_1
+    update_interval: never
+    max_cmd_retries: 2
+    on_offline: &group_offline
+      - lambda: id(inverter_1).set_online(false, function_code, address);
+
+  - id: inverter_settings
+    address: 1
+    modbus_id: modbus_inverter_1
+    update_interval: never
+    max_cmd_retries: 2
+    on_offline: *group_offline
 
 
 # LilyGo T-CAN485 transceiver power and enable pins
@@ -249,6 +320,19 @@ globals:
   - id: ac_charge_time_valid
     type: 'std::array<bool, 2>'
 
+  # Wire diagnostics are volatile. Counters restart at boot.
+  - {id: mb_waiting, type: bool}
+  - {id: mb_sent_ms, type: uint32_t}
+  - {id: mb_request_key, type: uint64_t}
+  - {id: mb_unanswered, type: 'std::vector<uint64_t>'}
+  - {id: mb_timeouts, type: uint32_t}
+  - {id: mb_retries, type: uint32_t}
+  - {id: mb_last_success, type: time_t}
+  - {id: mb_response_ms, type: float, initial_value: 'NAN'}
+  - {id: mb_cycle_start, type: uint32_t}
+  - {id: mb_fast_pending, type: uint8_t}
+  - {id: mb_cycle_ms, type: float, initial_value: 'NAN'}
+
   - id: modbus_connection_epoch
     type: uint32_t
   - id: modbus_active_address
@@ -270,7 +354,7 @@ globals:
 # ------------------------------------------------------------------------
 binary_sensor:
   - platform: modbus_controller
-    modbus_controller_id: inverter_1
+    modbus_controller_id: inverter_modes
     name: "AC Couple Enabled"
     register_type: read
     address: 77
@@ -296,7 +380,7 @@ binary_sensor:
 # Defaults shared by register sensors and numeric controls.
 .holding_word: &holding_word
   platform: modbus_controller
-  modbus_controller_id: inverter_1
+  modbus_controller_id: inverter_settings
   internal: true
   register_type: holding
   value_type: U_WORD
@@ -320,7 +404,32 @@ binary_sensor:
 
 # Measurements and internal register readback
 # ------------------------------------------------------------------------
+.bus_metric: &bus_metric
+  platform: template
+  entity_category: diagnostic
+  accuracy_decimals: 0
+  update_interval: 15s
+
 sensor:
+  - <<: *bus_metric
+    name: "Modbus Response Time"
+    unit_of_measurement: ms
+    state_class: measurement
+    lambda: return id(mb_response_ms);
+  - <<: *bus_metric
+    name: "Modbus Fast Poll Duration"
+    unit_of_measurement: ms
+    state_class: measurement
+    lambda: return id(mb_cycle_ms);
+  - <<: *bus_metric
+    name: "Modbus Timeout Count"
+    state_class: total_increasing
+    lambda: return id(mb_timeouts);
+  - <<: *bus_metric
+    name: "Modbus Retry Count"
+    state_class: total_increasing
+    lambda: return id(mb_retries);
+
   - platform: modbus_controller
     modbus_controller_id: inverter_1
     name: "Battery Voltage"
@@ -402,7 +511,7 @@ sensor:
     reuse_previous_range: true  # Join across the gap after register 24.
 
   - platform: modbus_controller
-    modbus_controller_id: inverter_1
+    modbus_controller_id: inverter_settings
     name: "Temperature Battery"
     id: temp_battery
     register_type: read
@@ -467,7 +576,11 @@ sensor:
     on_value:
       - lambda: id(handle_config_read).execute(6, x, id(ac_couple_end_soc));
 
-  - <<: *holding_word
+  - platform: modbus_controller
+    modbus_controller_id: inverter_modes
+    internal: true
+    register_type: holding
+    value_type: U_WORD
     id: reg120
     name: "reg120_raw"
     address: 120
@@ -509,7 +622,7 @@ sensor:
             }
 
   - platform: modbus_controller
-    modbus_controller_id: inverter_1
+    modbus_controller_id: inverter_modes
     name: "ac_first_schedule_raw"
     id: ac_first_schedule_raw
     register_type: holding
@@ -1173,9 +1286,34 @@ script:
       - script.execute: {id: queue_readback, address: 220, count: 2, slot: 5, verify: false}
       - delay: 30s
 
-# Recovery for writes that never received an acknowledgement
+# Stagger slower groups after startup. A complete initial poll populates
+# every control. Keep the existing register boundaries for recovery reads.
 # ------------------------------------------------------------------------
 interval:
+  - interval: 3s
+    then:
+      - lambda: |-
+          static uint8_t tick = 0;
+          static bool first = true;
+          if (id(inverter_1).get_module_offline()) {
+            // Failed probes while already offline do not fire on_offline again.
+            if (!id(inverter_1).can_send() && id(mb_waiting)) {
+              ++id(mb_timeouts);
+              id(mb_waiting) = false;
+              id(mb_unanswered).clear();
+            }
+            id(inverter_1).update();
+            return;
+          }
+          id(mb_cycle_start) = millis();
+          id(mb_fast_pending) = 0x0F;
+          id(inverter_1).update();                         // 3s live telemetry
+          if (tick % 5 == 0) id(inverter_modes).update(); // 15s modes / AC First
+          if (first || tick == 9) id(inverter_settings).update();  // 30s after initial poll
+          first = false;
+          tick = (tick + 1) % 10;
+
+  # Recovery for writes that never received an acknowledgement.
   - interval: 10s
     then:
       - lambda: |-
@@ -1392,6 +1530,15 @@ number:
 # Uptime, working mode, and diagnostic messages
 # ------------------------------------------------------------------------
 text_sensor:
+  # A float sensor loses seconds of precision for Unix timestamps.
+  - platform: template
+    name: "Modbus Last Successful Communication"
+    entity_category: diagnostic
+    update_interval: 15s
+    lambda: |-
+      if (!id(mb_last_success)) return {};
+      return ESPTime::from_epoch_utc(id(mb_last_success)).strftime("%Y-%m-%dT%H:%M:%SZ");
+
   - platform: uptime
     name: "Uptime"
     icon: mdi:clock-outline
